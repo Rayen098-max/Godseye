@@ -1,113 +1,55 @@
 """
-Hybrid Auditor Engine:
-1. Primary ($0 Token): Local Ollama ('audi-auditor:latest' based on qwen2.5vl:3b).
-2. Secondary (4-Key Rotation Pool): Google Gemini API keys rotated round-robin
-   with automatic cooldown on 429/503 errors, used ONLY for low-confidence
-   high-weight tie-breakers or when Ollama is unavailable.
+Local-Only Store Auditor Engine:
+1. Primary ($0 Token): Local Ollama ('godseye-auditor:latest' based on qwen2.5vl:3b).
+2. Optional Second Opinion: Optional second local Ollama model (OLLAMA_SECONDARY_MODEL);
+   otherwise low-confidence 8-pt items are explicitly marked `needs_review=True`.
+No cloud APIs, no API keys, no paid services.
 """
 import os
 import json
-import time
-import base64
 import logging
+import base64
 import requests
 import cv2
 from typing import List, Dict, Any, Optional
 from dotenv import load_dotenv
 
 load_dotenv()
-logger = logging.getLogger("HybridAuditor")
-
-
-class GeminiKeyRotator:
-    """Thread-safe round-robin 4-key rotator with automatic cooldown on quota errors."""
-
-    def __init__(self, keys: Optional[List[str]] = None, model: Optional[str] = None):
-        raw_keys = keys or os.getenv("GEMINI_API_KEYS", os.getenv("GEMINI_API_KEY", ""))
-        if isinstance(raw_keys, str):
-            self.keys = [k.strip() for k in raw_keys.split(",") if k.strip()]
-        else:
-            self.keys = list(raw_keys)
-
-        self.model = model or os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
-        self.index = 0
-        self.cooldown_until: Dict[str, float] = {k: 0.0 for k in self.keys}
-        self.usage_counts: Dict[str, int] = {k: 0 for k in self.keys}
-        logger.info(f"GeminiKeyRotator initialized with {len(self.keys)} API key(s).")
-
-    def get_next_key(self) -> Optional[str]:
-        if not self.keys:
-            return None
-        now = time.time()
-        for _ in range(len(self.keys)):
-            key = self.keys[self.index]
-            self.index = (self.index + 1) % len(self.keys)
-            if now >= self.cooldown_until.get(key, 0.0):
-                return key
-        return None
-
-    def mark_rate_limited(self, key: str, cooldown_seconds: int = 65):
-        self.cooldown_until[key] = time.time() + cooldown_seconds
-        logger.warning(f"Key ...{key[-6:]} rate-limited. Cooling down for {cooldown_seconds}s.")
-
-    def call_gemini(self, prompt: str, image_bgr=None) -> str:
-        from google import genai
-        from google.genai import types
-
-        last_err = None
-        for _ in range(len(self.keys)):
-            key = self.get_next_key()
-            if not key:
-                raise RuntimeError("All 4 Gemini API keys are currently in cooldown.")
-            try:
-                client = genai.Client(api_key=key)
-                contents: List[Any] = []
-                if image_bgr is not None:
-                    ok, buf = cv2.imencode(".jpg", image_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-                    if ok:
-                        contents.append(types.Part.from_bytes(data=buf.tobytes(), mime_type="image/jpeg"))
-                contents.append(prompt)
-
-                res = client.models.generate_content(
-                    model=self.model,
-                    contents=contents,
-                    config=types.GenerateContentConfig(temperature=0.1),
-                )
-                self.usage_counts[key] += 1
-                return res.text
-            except Exception as e:
-                err_str = str(e)
-                last_err = e
-                if "429" in err_str or "503" in err_str or "RESOURCE_EXHAUSTED" in err_str:
-                    self.mark_rate_limited(key)
-                else:
-                    logger.warning(f"Gemini call failed on key ...{key[-6:]}: {e}")
-        raise RuntimeError(f"All Gemini keys failed. Last error: {last_err}")
-
-    def get_usage_summary(self) -> Dict[str, int]:
-        return {f"...{k[-6:]}": count for k, count in self.usage_counts.items()}
+logger = logging.getLogger("LocalAuditor")
 
 
 class HybridAuditor:
-    """Runs 95%+ of vision & scoring locally on Ollama ('audi-auditor'), using Gemini only as tie-breaker."""
+    """100% local Ollama vision & SOP scorer (class name preserved for backwards compatibility)."""
 
-    def __init__(self, sops_path: str = "audit_sops.json", max_cloud_calls_per_session: int = 120):
+    def __init__(self, sops_path: str = "audit_sops.json"):
         self.ollama_host = os.getenv("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
         self.ollama_model = os.getenv("OLLAMA_MODEL", "godseye-auditor:latest")
-        self.rotator = GeminiKeyRotator()
-        self.max_cloud_calls = max_cloud_calls_per_session
-        self.cloud_calls_used = 0
+        self.secondary_model = os.getenv("OLLAMA_SECONDARY_MODEL", "").strip()
+        self.keep_alive = os.getenv("OLLAMA_KEEP_ALIVE", "0")
         self.local_calls_used = 0
+        self.secondary_calls_used = 0
 
         with open(sops_path, "r", encoding="utf-8") as f:
             self.sops = json.load(f)
 
-    def _call_ollama(self, prompt: str, image_bgr=None, timeout: int = 180) -> str:
+    def _call_ollama(
+        self,
+        prompt: str,
+        image_bgr=None,
+        timeout: int = 180,
+        model: Optional[str] = None,
+        keep_alive: Optional[str] = None,
+    ) -> str:
+        target_model = model or self.ollama_model
+        ka = self.keep_alive if keep_alive is None else keep_alive
+        # keep_alive=0 releases the 3-4 GB vision model from RAM between passes on 16 GB i3-1315U
+        ka_val: Any = 0 if str(ka) == "0" else ka
+
         payload: Dict[str, Any] = {
-            "model": self.ollama_model,
+            "model": target_model,
             "messages": [{"role": "user", "content": prompt}],
             "stream": False,
-            "keep_alive": "30m",
+            "keep_alive": ka_val,
             "format": "json",
             "options": {"temperature": 0.1, "num_predict": 700},
         }
@@ -121,13 +63,17 @@ class HybridAuditor:
 
         resp = requests.post(f"{self.ollama_host}/api/chat", json=payload, timeout=timeout)
         resp.raise_for_status()
-        self.local_calls_used += 1
+        if target_model == self.ollama_model:
+            self.local_calls_used += 1
+        else:
+            self.secondary_calls_used += 1
         return resp.json()["message"]["content"]
 
     def analyze_zone_crop(self, crop_bgr, zone_name: str, customer_id: str, is_critical_8pt: bool = False) -> Dict[str, Any]:
         """
-        Inspects a cropped zone snapshot locally via Ollama 'audi-auditor'.
-        Only escalates to the 4-key Gemini pool if confidence is LOW on a critical 8-pt SOP.
+        Inspects a cropped zone snapshot locally via Ollama.
+        If confidence is LOW on a critical 8-pt SOP, optionally checks a second local model
+        or marks `needs_review=True`. Never calls any cloud API.
         """
         prompt = (
             f"Zone: {zone_name} | Active Customer: {customer_id}\n"
@@ -146,19 +92,26 @@ class HybridAuditor:
             logger.warning(f"Local Ollama crop check failed ({e}).")
             parsed = {"observation": raw_text or "Zone dwell observed", "confidence": "LOW"}
 
-        if (
-            is_critical_8pt
-            and parsed.get("confidence") == "LOW"
-            and self.cloud_calls_used < self.max_cloud_calls
-        ):
+        needs_review = str(parsed.get("confidence", "LOW")).upper() != "HIGH"
+        if is_critical_8pt and needs_review and self.secondary_model:
             try:
-                cloud_text = self.rotator.call_gemini(prompt, image_bgr=crop_bgr)
-                self.cloud_calls_used += 1
-                parsed = self._extract_json(cloud_text)
-                source_tier = "Gemini-4Key-TieBreaker"
+                second_text = self._call_ollama(prompt, image_bgr=crop_bgr, model=self.secondary_model)
+                second_parsed = self._extract_json(second_text)
+                self.secondary_calls_used += 0  # already counted in _call_ollama
+                if (
+                    second_parsed.get("customer_performing_action") == parsed.get("customer_performing_action")
+                    and str(second_parsed.get("confidence", "")).upper() == "HIGH"
+                ):
+                    parsed = second_parsed
+                    needs_review = False
+                    source_tier = f"Ollama-Secondary({self.secondary_model})"
+                else:
+                    needs_review = True
+                    source_tier = "Ollama-Disagreed-NeedsReview"
             except Exception as e:
-                logger.warning(f"Cloud tie-breaker skipped: {e}")
+                logger.warning(f"Secondary local model check failed: {e}")
 
+        parsed["needs_review"] = bool(needs_review)
         parsed["source_tier"] = source_tier
         return parsed
 
@@ -208,18 +161,18 @@ Return ONLY valid JSON:
   }}
 }}
 """
-        raw = ""
         try:
             raw = self._call_ollama(prompt, timeout=180)
             data = self._extract_json(raw)
         except Exception as e:
-            logger.warning(f"Ollama scoring failed ({e}); falling back to 4-key Gemini.")
-            if self.cloud_calls_used < self.max_cloud_calls:
-                raw = self.rotator.call_gemini(prompt)
-                self.cloud_calls_used += 1
-                data = self._extract_json(raw)
-            else:
-                data = {"is_3min_exception": duration_minutes <= 3.0, "scenarios_triggered": [], "parameter_results": {}}
+            logger.warning(f"Local Ollama scoring failed ({e}); marking needs_review.")
+            data = {
+                "is_3min_exception": duration_minutes <= 3.0,
+                "scenarios_triggered": [],
+                "needs_review": True,
+                "error": str(e),
+                "parameter_results": {},
+            }
 
         return data
 

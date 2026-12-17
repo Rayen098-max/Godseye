@@ -1,0 +1,14 @@
+{
+  "min_dwell_sec": 3.0,
+  "exit_timeout_sec": 30.0,
+  "group_merge_window_sec": 4.0,
+  "crops_root": "data/crops",
+  "save_zone_crops": true,
+  "critical_8pt_zones": [
+    "Sleep_Lab",
+    "Mattress_Zone",
+    "Mattress_Recommender_T",
+    "Foot_Massager",
+    "Bedding"
+  ]
+}

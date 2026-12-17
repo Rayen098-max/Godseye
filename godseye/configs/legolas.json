@@ -1,0 +1,18 @@
+{
+  "model_path": "yolov8n_int8_openvino_model",
+  "fallback_model_path": "yolov8n.pt",
+  "conf_threshold": 0.35,
+  "tracker_name": "bytetrack.yaml",
+  "resolution_by_band": {
+    "triage": 480,
+    "tracked": 640
+  },
+  "sample_rate_hz_by_band": {
+    "<=2x": 3.0,
+    "<=8x": 1.0,
+    ">8x": 0.5
+  },
+  "max_track_speed": 2.0,
+  "motion_presence_threshold": 0.012,
+  "tracked_cameras": null
+}

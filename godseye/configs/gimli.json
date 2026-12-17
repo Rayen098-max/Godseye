@@ -1,0 +1,7 @@
+{
+  "cpu_high_pct": 85.0,
+  "cpu_clear_pct": 68.0,
+  "min_free_ram_gb": 2.0,
+  "min_free_disk_gb": 2.0,
+  "require_ivms_process": false
+}

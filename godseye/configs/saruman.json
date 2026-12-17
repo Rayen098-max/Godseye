@@ -1,0 +1,5 @@
+{
+  "enabled": true,
+  "max_claims_per_day": 20,
+  "low_margin_threshold": 0.65
+}

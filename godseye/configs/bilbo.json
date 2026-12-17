@@ -1,0 +1,71 @@
+{
+  "planned_cut_wall_sec": 270.0,
+  "overlap_content_sec": 45.0,
+  "frozen_hash_sec": 2.0,
+  "frozen_osd_sec": 4.0,
+  "resume_verify_min_content_sec": 5.0,
+  "resume_verify_timeout_wall_sec": 12.0,
+  "max_recovery_attempts": 3,
+  "expected_day_hours": 11.5,
+  "default_speed": 16,
+  "occupied_speed": 4,
+  "tracked_speed": 2,
+  "motion_spike_threshold": 0.06,
+  "whitelisted_dialogs": [
+    "tip",
+    "notice",
+    "playback finished"
+  ],
+  "ivms_exe_path": "C:\\Program Files (x86)\\iVMS-4200 Site\\iVMS-4200 Client\\iVMS-4200.Framework.C.exe",
+  "vault_service_name": "Godseye-iVMS-4200",
+  "vault_username": "g84ki",
+  "ui_controls": {
+    "play_pause_xy": [
+      1080,
+      921
+    ],
+    "speed_dropdown_xy": null,
+    "speed_up_xy": [
+      1215,
+      924
+    ],
+    "speed_down_xy": [
+      1153,
+      925
+    ],
+    "speed_buttons": {},
+    "timeline_bar_bbox": [
+      987,
+      944,
+      1807,
+      968
+    ],
+    "remote_playback_tab_xy": [
+      313,
+      54
+    ],
+    "progress_end_roi": [
+      0.85,
+      0.93,
+      0.99,
+      0.99
+    ],
+    "player_clock_roi": [
+      0.05,
+      0.93,
+      0.3,
+      0.99
+    ],
+    "dialog_roi": [
+      0.25,
+      0.25,
+      0.75,
+      0.75
+    ]
+  },
+  "hotkeys": {
+    "play_pause": "space",
+    "speed_up": null,
+    "speed_down": null
+  }
+}

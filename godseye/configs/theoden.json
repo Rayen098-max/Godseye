@@ -1,0 +1,10 @@
+{
+  "escalate_kinds": [
+    "dead_feed",
+    "failed_recovery",
+    "coverage_gap_gt_10pct",
+    "8pt_needs_review"
+  ],
+  "alerts_jsonl_path": "data/alerts.jsonl",
+  "enable_windows_toast": false
+}

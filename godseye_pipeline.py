@@ -511,7 +511,7 @@ class GodseyePipeline:
             generate_timeline_graph()
             logger.info(
                 f"Session Complete | Local Ollama: {self.auditor.local_calls_used} | "
-                f"Cloud Gemini: {self.auditor.cloud_calls_used} | Charts saved in processed_data/"
+                f"Secondary Local: {self.auditor.secondary_calls_used} | Charts saved in processed_data/"
             )
 
 

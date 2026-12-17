@@ -1,0 +1,9 @@
+{
+  "sops_path": "audit_sops.json",
+  "time_tolerance_sec": 60.0,
+  "max_valid_speed": 2.0,
+  "min_mattress_dwell_sec": 3.0,
+  "required_mattress_count": 3,
+  "closure_tolerance": 1,
+  "low_margin_threshold": 0.65
+}

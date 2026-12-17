@@ -1,0 +1,7 @@
+{
+  "store_open_hour": 11,
+  "store_close_hour": 21,
+  "occupancy_spike_threshold": 4,
+  "z_sigma": 2.5,
+  "min_baseline_samples": 5
+}

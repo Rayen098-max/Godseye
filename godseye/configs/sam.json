@@ -1,0 +1,21 @@
+{
+  "daily_crop_budget": 200,
+  "crops_root": "data/crops",
+  "cre_hist_corr_threshold": 0.7,
+  "blue_uniform_pixel_ratio": 0.28,
+  "conduct_vocabulary": [
+    "demonstration",
+    "water",
+    "brochure",
+    "tablet",
+    "walk_to_door",
+    "observation"
+  ],
+  "critical_8pt_zones": [
+    "Sleep_Lab",
+    "Mattress_Zone",
+    "Mattress_Recommender_T",
+    "Foot_Massager"
+  ],
+  "use_ollama_vision": true
+}

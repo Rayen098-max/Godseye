@@ -5,12 +5,18 @@
 .venv/
 __pycache__/
 *.pyc
+.pytest_cache/
 
 # Large Model Weights & Generated Outputs
 *.pt
 *.onnx
+*_openvino_model/
 *.db
+*.db-wal
+*.db-shm
+*.jsonl
 *.csv
 *_audit_report.xlsx
 processed_data/
+data/
 sample_frame.jpg

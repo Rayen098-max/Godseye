@@ -1,0 +1,5 @@
+{
+  "proximity_norm_threshold": 0.14,
+  "frame_width_ref": 640.0,
+  "handoff_window_sec": 20.0
+}
