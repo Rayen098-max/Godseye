@@ -115,6 +115,21 @@ def ocr_text_region(
         return "", 0.0
 
 
+def read_tile_osd_label(
+    tile_bgr: np.ndarray,
+    label_roi_norm: Tuple[float, float, float, float] = (0.55, 0.84, 0.99, 0.99),
+    ocr_fn: Optional[Callable[[np.ndarray], Tuple[str, float]]] = None,
+) -> Tuple[str, float]:
+    """Reads the burned-in camera label (e.g. 'Camera 09') from a tile."""
+    text, conf = ocr_text_region(tile_bgr, label_roi_norm, ocr_fn=ocr_fn)
+    cleaned = " ".join(text.strip().split())
+    if cleaned:
+        return cleaned, conf
+    # Fallback: top-left overlay bar
+    text2, conf2 = ocr_text_region(tile_bgr, (0.0, 0.0, 0.45, 0.12), ocr_fn=ocr_fn)
+    return " ".join(text2.strip().split()), conf2
+
+
 class ClockNormalizer:
     """
     Normalizes per-camera burned-in OSD clocks to a shared reference timeline,
@@ -142,6 +157,10 @@ class ClockNormalizer:
         self._speed_samples: Deque[Tuple[float, float]] = deque(maxlen=max(60, min_speed_samples * 2))
         self._chunk_start_content: Optional[datetime] = None
         self._chunk_start_wall: Optional[float] = None
+
+    def set_reference_camera(self, ref_key: str) -> None:
+        self.reference_camera = ref_key
+        self._cam_offsets_sec.setdefault(ref_key, 0.0)
 
     def set_chunk_anchor(self, content_ts: datetime, wall_ts: float) -> None:
         self._chunk_start_content = content_ts

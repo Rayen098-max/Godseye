@@ -1,9 +1,8 @@
 """
-Sam - The CRE (Staff Presence & Conduct) Bot.
-Owns staff presence and conduct: floor presence, visitor approach, and zone actions
-backed by saved JPEG crops and a daily vision-model crop budget.
+Sam - The CRE (Staff Presence & Conduct) Bot (v4).
+Owns staff presence and conduct backed by JPEG crops and a daily vision-model crop budget.
+Uses Elrond's camera-keyed rescaled zones and never emits zone claims on unmarked/unmapped cameras.
 """
-import os
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 import cv2
@@ -22,7 +21,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "cre_hist_corr_threshold": 0.70,
     "blue_uniform_pixel_ratio": 0.28,
     "conduct_vocabulary": ["demonstration", "water", "brochure", "tablet", "walk_to_door", "observation"],
-    "critical_8pt_zones": ["Sleep_Lab", "Mattress_Zone", "Mattress_Recommender_T", "Foot_Massager"],
+    "critical_8pt_zones": ["Sleep Lab", "Mattress Zone", "Mattress Recommender T", "Foot Massager"],
     "use_ollama_vision": True,
 }
 
@@ -30,10 +29,10 @@ _RUNTIME: Dict[str, Any] = {
     "state": "ok",
     "detail": "Not yet run",
     "last_seq": 0,
-    "identity_map": {},          # (camera, track_id) -> identity_id
-    "staff_identities": {},      # identity_id -> uniform_name
+    "identity_map": {},
+    "staff_identities": {},
     "crops_used_today": 0,
-    "zone_crop_done": set(),     # (identity_id, zone_name)
+    "zone_crop_done": set(),
     "auditor": None,
     "recent_records": [],
     "errors": [],
@@ -48,10 +47,8 @@ def _match_cre_uniform(frame_bgr: np.ndarray, bbox: List[float], cre_suits: List
             return str(suit["name"])
 
     h_img, w_img = frame_bgr.shape[:2]
-    x1 = max(0, min(w_img, int(bbox[0])))
-    y1 = max(0, min(h_img, int(bbox[1])))
-    x2 = max(0, min(w_img, int(bbox[2])))
-    y2 = max(0, min(h_img, int(bbox[3])))
+    x1, y1 = max(0, min(w_img, int(bbox[0]))), max(0, min(h_img, int(bbox[1])))
+    x2, y2 = max(0, min(w_img, int(bbox[2]))), max(0, min(h_img, int(bbox[3])))
     h_box = y2 - y1
     if h_box <= 2 or x2 <= x1:
         return None
@@ -71,7 +68,7 @@ def _match_cre_uniform(frame_bgr: np.ndarray, bbox: List[float], cre_suits: List
     return None
 
 
-def _classify_conduct(observation: str, zone_name: str, vocab: List[str]) -> str:
+def _classify_conduct(observation: str, vocab: List[str]) -> str:
     low = observation.lower()
     if "water" in low or "bottle" in low or "coffee" in low or "tea" in low:
         return "water" if "water" in vocab else vocab[0]
@@ -97,6 +94,18 @@ def health() -> Dict[str, Any]:
     }
 
 
+def _find_camera_context(frame, skey: str, ckey: str, resolved_tiles: Dict[str, Any]):
+    for tkey, info in resolved_tiles.items():
+        if info.get("store_key") == skey and info.get("camera_key") == ckey:
+            tile = frame.tiles.get(tkey) if frame else None
+            if tile is not None:
+                vx, vy, vw, vh = info.get("video_rect", (0, 0, tile.shape[1], tile.shape[0]))
+                crop = tile[vy : vy + vh, vx : vx + vw] if (vw > 0 and vh > 0) else tile
+                return crop, info.get("zones", []), info.get("status", "mapped")
+            return None, info.get("zones", []), info.get("status", "mapped")
+    return None, [], "camera_unmapped"
+
+
 def run(ctx) -> None:
     cfg = ctx.config.get_all()
     for dep in ("legolas", "gollum", "elrond"):
@@ -108,7 +117,8 @@ def run(ctx) -> None:
                 {
                     "bot": NAME,
                     "record_type": "waiting_on",
-                    "camera": "GRID",
+                    "store_key": ctx.store_name,
+                    "camera_key": "GRID",
                     "ts_content": ts_c,
                     "frame_hash": fhash,
                     "payload": {"waiting_on": [dep]},
@@ -119,13 +129,11 @@ def run(ctx) -> None:
             ctx.bus.update_health("degraded", _RUNTIME["detail"])
             return
 
-    # Refresh identity links from Gollum
-    id_recs = ctx.bus.read(bot="gollum", record_types=["identity_merge", "identity_split"], since_seq=0, limit=500)
-    for ir in id_recs:
+    for ir in ctx.bus.read(bot="gollum", record_types=["identity_merge", "identity_split"], since_seq=0, limit=500):
         tid = ir["payload"].get("track_id")
         iid = ir["payload"].get("identity_id")
         if tid is not None and iid:
-            _RUNTIME["identity_map"][(ir["camera"], int(tid))] = iid
+            _RUNTIME["identity_map"][(ir["store_key"], ir["camera_key"], int(tid))] = iid
 
     tracks = ctx.bus.read(bot="legolas", record_type="track", since_seq=_RUNTIME["last_seq"], limit=300)
     if not tracks:
@@ -134,9 +142,7 @@ def run(ctx) -> None:
         ctx.bus.update_health("ok", _RUNTIME["detail"], metrics=health()["metrics"])
         return
 
-    geo_map = ctx.shared_runtime.get("geometry_map") or {"zones": {}, "doors": {}, "cre_suits": []}
-    cre_suits = geo_map.get("cre_suits", [])
-    zones_by_cam = geo_map.get("zones", {})
+    resolved_tiles = ctx.shared_runtime.get("resolved_tiles", {})
     frame = ctx.current_frame
     budget = int(cfg.get("daily_crop_budget", 200))
     vocab = list(cfg.get("conduct_vocabulary", DEFAULT_CONFIG["conduct_vocabulary"]))
@@ -145,18 +151,20 @@ def run(ctx) -> None:
 
     for tr in tracks:
         _RUNTIME["last_seq"] = max(_RUNTIME["last_seq"], tr["seq"])
-        cam = tr["camera"]
+        skey = tr["store_key"]
+        ckey = tr["camera_key"]
         tid = tr["payload"].get("track_id")
         if tid is None:
             continue
-        iid = _RUNTIME["identity_map"].get((cam, int(tid)), f"{cam}:{tid}")
+        iid = _RUNTIME["identity_map"].get((skey, ckey, int(tid)), f"{skey}:{ckey}:{tid}")
         bbox = tr["payload"].get("bbox") or []
         ts_c = tr["ts_content"]
         fhash = tr["frame_hash"]
 
+        video_crop, cam_zones, m_status = _find_camera_context(frame, skey, ckey, resolved_tiles)
         uniform_name = tr["payload"].get("forced_cre_suit") or _RUNTIME["staff_identities"].get(iid)
-        if not uniform_name and frame is not None and cam in getattr(frame, "quads", {}) and len(bbox) == 4:
-            uniform_name = _match_cre_uniform(frame.quads[cam], bbox, cre_suits, cfg)
+        if not uniform_name and video_crop is not None and len(bbox) == 4:
+            uniform_name = _match_cre_uniform(video_crop, bbox, [], cfg)
 
         if not uniform_name:
             continue
@@ -166,115 +174,109 @@ def run(ctx) -> None:
             {
                 "bot": NAME,
                 "record_type": "staff_present",
-                "camera": cam,
+                "store_key": skey,
+                "camera_key": ckey,
+                "layout": tr.get("layout"),
                 "ts_content": ts_c,
                 "frame_hash": fhash,
                 "geometry_version": tr.get("geometry_version"),
                 "speed_commanded": tr.get("speed_commanded"),
                 "speed_observed": tr.get("speed_observed"),
                 "trust": tr.get("trust", "high"),
-                "payload": {
-                    "identity_id": iid,
-                    "track_id": int(tid),
-                    "uniform": uniform_name,
-                    "bbox": bbox,
-                },
+                "payload": {"identity_id": iid, "track_id": int(tid), "uniform": uniform_name, "bbox": bbox},
             }
         )
         if rec:
             _RUNTIME["recent_records"] = (_RUNTIME["recent_records"] + [rec])[-40:]
 
-        # Check zone conduct & vision crop read
-        if frame is not None and cam in getattr(frame, "quads", {}) and len(bbox) == 4:
-            quad = frame.quads[cam]
-            qh, qw = quad.shape[:2]
-            cx, cy = (bbox[0] + bbox[2]) / 2.0, bbox[3]
-            for zname, poly in zones_by_cam.get(cam, {}).items():
-                if not point_in_poly((cx, cy), poly, qw, qh):
-                    continue
-                if (iid, zname) in _RUNTIME["zone_crop_done"]:
-                    continue
-                _RUNTIME["zone_crop_done"].add((iid, zname))
+        # Never make zone claims on unmapped or stale cameras
+        if m_status != "mapped" or video_crop is None or len(bbox) != 4:
+            continue
 
-                crop_bgr = crop_box_padded(quad, bbox, pad=50)
-                crop_path, crop_hash = save_evidence_crop(
-                    crop_bgr,
-                    cfg.get("crops_root", "data/crops"),
-                    ctx.date_str,
-                    NAME,
-                    cam,
-                    ts_c,
-                )
+        vh, vw = video_crop.shape[:2]
+        cx, cy = (bbox[0] + bbox[2]) / 2.0, bbox[3]
+        for z in cam_zones:
+            zname = z["name"]
+            if z.get("type") == "ignore":
+                continue
+            if not point_in_poly((cx, cy), z["polygon_norm"], vw, vh):
+                continue
+            if (iid, zname) in _RUNTIME["zone_crop_done"]:
+                continue
+            _RUNTIME["zone_crop_done"].add((iid, zname))
 
-                if _RUNTIME["crops_used_today"] >= budget:
-                    nr = ctx.bus.write(
-                        {
-                            "bot": NAME,
-                            "record_type": "needs_review",
-                            "camera": cam,
-                            "ts_content": ts_c,
-                            "frame_hash": crop_hash,
-                            "crop_path": crop_path,
-                            "geometry_version": tr.get("geometry_version"),
-                            "speed_commanded": tr.get("speed_commanded"),
-                            "speed_observed": tr.get("speed_observed"),
-                            "trust": "low",
-                            "payload": {
-                                "identity_id": iid,
-                                "zone": zname,
-                                "reason": "daily_crop_budget_exhausted",
-                                "budget": budget,
-                            },
-                        }
-                    )
-                    if nr:
-                        _RUNTIME["recent_records"] = (_RUNTIME["recent_records"] + [nr])[-40:]
-                    continue
+            crop_bgr = crop_box_padded(video_crop, bbox, pad=50)
+            crop_path, crop_hash = save_evidence_crop(crop_bgr, cfg.get("crops_root", "data/crops"), ctx.date_str, NAME, f"{skey}_{ckey}", ts_c)
 
-                _RUNTIME["crops_used_today"] += 1
-                is_crit = any(zname.startswith(cz) or cz in zname for cz in critical_zones)
-                if vision_fn is not None:
-                    ai_res = vision_fn(crop_bgr, zname, iid, is_crit)
-                elif cfg.get("use_ollama_vision", True):
-                    lock = ctx.shared_runtime.get("vision_lock")
-                    if _RUNTIME["auditor"] is None:
-                        _RUNTIME["auditor"] = HybridAuditor()
-                    if lock is not None:
-                        with lock:
-                            ai_res = _RUNTIME["auditor"].analyze_zone_crop(crop_bgr, zname, iid, is_critical_8pt=is_crit)
-                    else:
-                        ai_res = _RUNTIME["auditor"].analyze_zone_crop(crop_bgr, zname, iid, is_critical_8pt=is_crit)
-                else:
-                    ai_res = {"observation": f"CRE in {zname}", "customer_performing_action": False, "staff_present": True, "confidence": "LOW"}
-
-                obs = str(ai_res.get("observation", ""))
-                conduct = _classify_conduct(obs, zname, vocab)
-                crec = ctx.bus.write(
+            if _RUNTIME["crops_used_today"] >= budget:
+                nr = ctx.bus.write(
                     {
                         "bot": NAME,
-                        "record_type": "staff_conduct",
-                        "camera": cam,
+                        "record_type": "needs_review",
+                        "store_key": skey,
+                        "camera_key": ckey,
+                        "layout": tr.get("layout"),
                         "ts_content": ts_c,
                         "frame_hash": crop_hash,
                         "crop_path": crop_path,
                         "geometry_version": tr.get("geometry_version"),
                         "speed_commanded": tr.get("speed_commanded"),
                         "speed_observed": tr.get("speed_observed"),
-                        "trust": "high" if str(ai_res.get("confidence", "LOW")).upper() == "HIGH" else "low",
-                        "payload": {
-                            "identity_id": iid,
-                            "zone": zname,
-                            "conduct": conduct,
-                            "observation": obs,
-                            "customer_performing_action": bool(ai_res.get("customer_performing_action", False)),
-                            "staff_present": bool(ai_res.get("staff_present", True)),
-                            "confidence": ai_res.get("confidence", "LOW"),
-                            "needs_review": bool(ai_res.get("needs_review", False)),
-                        },
+                        "trust": "low",
+                        "payload": {"identity_id": iid, "zone": zname, "reason": "daily_crop_budget_exhausted", "budget": budget},
                     }
                 )
-                if crec:
-                    _RUNTIME["recent_records"] = (_RUNTIME["recent_records"] + [crec])[-40:]
+                if nr:
+                    _RUNTIME["recent_records"] = (_RUNTIME["recent_records"] + [nr])[-40:]
+                continue
+
+            _RUNTIME["crops_used_today"] += 1
+            is_crit = any(cz.lower() in zname.lower() for cz in critical_zones)
+            if vision_fn is not None:
+                ai_res = vision_fn(crop_bgr, zname, iid, is_crit)
+            elif cfg.get("use_ollama_vision", True):
+                lock = ctx.shared_runtime.get("vision_lock")
+                if _RUNTIME["auditor"] is None:
+                    _RUNTIME["auditor"] = HybridAuditor()
+                if lock is not None:
+                    with lock:
+                        ai_res = _RUNTIME["auditor"].analyze_zone_crop(crop_bgr, zname, iid, is_critical_8pt=is_crit)
+                else:
+                    ai_res = _RUNTIME["auditor"].analyze_zone_crop(crop_bgr, zname, iid, is_critical_8pt=is_crit)
+            else:
+                ai_res = {"observation": f"CRE in {zname}", "customer_performing_action": False, "staff_present": True, "confidence": "LOW"}
+
+            obs = str(ai_res.get("observation", ""))
+            conduct = _classify_conduct(obs, vocab)
+            crec = ctx.bus.write(
+                {
+                    "bot": NAME,
+                    "record_type": "staff_conduct",
+                    "store_key": skey,
+                    "camera_key": ckey,
+                    "layout": tr.get("layout"),
+                    "ts_content": ts_c,
+                    "frame_hash": crop_hash,
+                    "crop_path": crop_path,
+                    "geometry_version": tr.get("geometry_version"),
+                    "speed_commanded": tr.get("speed_commanded"),
+                    "speed_observed": tr.get("speed_observed"),
+                    "trust": "high" if str(ai_res.get("confidence", "LOW")).upper() == "HIGH" else "low",
+                    "payload": {
+                        "identity_id": iid,
+                        "zone": zname,
+                        "conduct": conduct,
+                        "observation": obs,
+                        "customer_performing_action": bool(ai_res.get("customer_performing_action", False)),
+                        "staff_present": bool(ai_res.get("staff_present", True)),
+                        "confidence": ai_res.get("confidence", "LOW"),
+                        "needs_review": bool(ai_res.get("needs_review", False)),
+                        "mapping_status": m_status,
+                    },
+                }
+            )
+            if crec:
+                _RUNTIME["recent_records"] = (_RUNTIME["recent_records"] + [crec])[-40:]
 
     _RUNTIME["state"] = "ok"
     _RUNTIME["detail"] = f"staff={len(_RUNTIME['staff_identities'])} crops={_RUNTIME['crops_used_today']}/{budget}"

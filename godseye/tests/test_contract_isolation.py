@@ -72,20 +72,22 @@ def test_restart_one_bot_does_not_alter_other_bot_records(tmp_path):
     import numpy as np
 
     bus = EventBus(db_path=str(tmp_path / "events.db"), jsonl_path=str(tmp_path / "events.jsonl"))
-    cap = CaptureManager(check_foreground=False)
+    cap = CaptureManager(backend="tablet", layout="4up")
     grid = np.zeros((360, 640, 3), dtype=np.uint8)
-    cf = cap.frame_from_grid_image(grid, wall_ts=1000.0)
-    shared = {"ts_content_grid": "2026-12-16T11:00:00"}
+    cf = cap.frame_from_grid_image(grid, layout="4up", wall_ts=1000.0)
+    shared = {"ts_content_grid": "2026-12-16T11:00:00", "ocr_label_fn": lambda tkey, img: "Camera 08"}
 
-    ctx_e = make_bot_context(elrond.NAME, bus, elrond.DEFAULT_CONFIG, "Andheri_Lux", "2026-12-16", config_dir=str(tmp_path / "cfg"), current_frame=cf, shared_runtime=shared)
+    elrond._RUNTIME.update({"last_tile_status": {}, "recent_records": [], "errors": []})
+    ctx_e = make_bot_context(elrond.NAME, bus, elrond.DEFAULT_CONFIG, "andheri_lux", "2026-12-16", config_dir=str(tmp_path / "cfg"), current_frame=cf, shared_runtime=shared)
     elrond.run(ctx_e)
     before_elrond = bus.query(bot="elrond")
-    assert len(before_elrond) == 1
+    assert len(bus.query(bot="elrond", record_type="tile_mapping")) == 4
+    assert len(before_elrond) == 8  # 4 tile_mapping + 4 alert_request (unmapped)
 
     # Restart / re-run legolas with injected detector
     shared["legolas_detector_fn"] = lambda cam, q, allow_tracks, imgsz: [{"bbox": [1, 2, 3, 4], "conf": 0.9, "track_id": 1}]
     shared["speed_observed"] = 2.0
-    ctx_l = make_bot_context(legolas.NAME, bus, legolas.DEFAULT_CONFIG, "Andheri_Lux", "2026-12-16", config_dir=str(tmp_path / "cfg"), current_frame=cf, shared_runtime=shared)
+    ctx_l = make_bot_context(legolas.NAME, bus, legolas.DEFAULT_CONFIG, "andheri_lux", "2026-12-16", config_dir=str(tmp_path / "cfg"), current_frame=cf, shared_runtime=shared)
     legolas._RUNTIME["last_sample_wall"].clear()
     legolas.run(ctx_l)
 

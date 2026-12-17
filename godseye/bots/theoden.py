@@ -13,10 +13,18 @@ import subprocess
 from typing import Any, Dict, List
 
 NAME = "theoden"
-OWNS = "Owns alert triage and human escalation; surfaces only dead feeds, failed recovery, >10% gaps, and 8-pt needs_review."
+OWNS = "Owns alert triage and human escalation; surfaces only cable loss, unmapped tiles, throttling, failed recovery, coverage gaps, and 8-pt needs_review."
 
 DEFAULT_CONFIG: Dict[str, Any] = {
-    "escalate_kinds": ["dead_feed", "failed_recovery", "coverage_gap_gt_10pct", "8pt_needs_review"],
+    "escalate_kinds": [
+        "dead_feed",
+        "cable_loss",
+        "unmapped_tiles",
+        "throttling",
+        "failed_recovery",
+        "coverage_gap_gt_10pct",
+        "8pt_needs_review",
+    ],
     "alerts_jsonl_path": "data/alerts.jsonl",
     "enable_windows_toast": False,
 }
@@ -78,7 +86,8 @@ def run(ctx) -> None:
             _RUNTIME["escalated_total"] += 1
             alert_entry = {
                 "ts_content": req["ts_content"],
-                "camera": req["camera"],
+                "store_key": req["store_key"],
+                "camera_key": req["camera_key"],
                 "source_bot": req["bot"],
                 "kind": kind,
                 "severity": pl.get("severity", "high"),
@@ -97,7 +106,9 @@ def run(ctx) -> None:
                 {
                     "bot": NAME,
                     "record_type": "human_alert",
-                    "camera": req["camera"],
+                    "store_key": req["store_key"],
+                    "camera_key": req["camera_key"],
+                    "layout": req.get("layout"),
                     "ts_content": req["ts_content"],
                     "frame_hash": req.get("frame_hash"),
                     "crop_path": req.get("crop_path"),
@@ -112,7 +123,9 @@ def run(ctx) -> None:
                 {
                     "bot": NAME,
                     "record_type": "alert_suppressed",
-                    "camera": req["camera"],
+                    "store_key": req["store_key"],
+                    "camera_key": req["camera_key"],
+                    "layout": req.get("layout"),
                     "ts_content": req["ts_content"],
                     "frame_hash": req.get("frame_hash"),
                     "crop_path": req.get("crop_path"),

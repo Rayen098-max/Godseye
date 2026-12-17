@@ -105,7 +105,9 @@ def run(ctx) -> None:
             {
                 "bot": NAME,
                 "record_type": "adversarial_challenge",
-                "camera": vr["camera"],
+                "store_key": vr["store_key"],
+                "camera_key": vr["camera_key"],
+                "layout": vr.get("layout"),
                 "ts_content": vr["ts_content"],
                 "frame_hash": vr.get("frame_hash"),
                 "crop_path": vr.get("crop_path"),

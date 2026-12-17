@@ -1,6 +1,6 @@
 """
-Single Append-Only Event Log (SQLite WAL + JSONL mirror) & Per-Bot Isolation Tables.
-Every record must carry `camera`, `ts_content`, and either `frame_hash` or `crop_path`.
+Single Append-Only Event Log (SQLite WAL + JSONL mirror) & Per-Bot Isolation Tables (v4).
+Every record MUST carry `store_key`, `camera_key`, `ts_content`, and either `frame_hash` or `crop_path`.
 Records missing evidence or attempting cross-bot writes are rejected at write time.
 """
 import json
@@ -44,7 +44,10 @@ class EventBus:
                         ts_wall TEXT NOT NULL,
                         ts_content TEXT NOT NULL,
                         ts_osd_raw TEXT,
+                        store_key TEXT NOT NULL,
+                        camera_key TEXT NOT NULL,
                         camera TEXT NOT NULL,
+                        layout TEXT,
                         bot TEXT NOT NULL,
                         record_type TEXT NOT NULL,
                         frame_hash TEXT,
@@ -58,9 +61,19 @@ class EventBus:
                     )
                     """
                 )
+                # Ensure columns exist when opening pre-v4 DBs
+                existing_cols = {r["name"] for r in conn.execute("PRAGMA table_info(events)").fetchall()}
+                for col, ddl in (
+                    ("store_key", "TEXT NOT NULL DEFAULT ''"),
+                    ("camera_key", "TEXT NOT NULL DEFAULT ''"),
+                    ("layout", "TEXT"),
+                ):
+                    if col not in existing_cols:
+                        conn.execute(f"ALTER TABLE events ADD COLUMN {col} {ddl};")
+
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_events_bot_seq ON events(bot, seq);")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_events_type_ts ON events(record_type, ts_content);")
-                conn.execute("CREATE INDEX IF NOT EXISTS idx_events_cam_ts ON events(camera, ts_content);")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_events_store_cam ON events(store_key, camera_key, ts_content);")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_events_dedup ON events(dedup_key);")
                 conn.execute(
                     """
@@ -92,9 +105,13 @@ class EventBus:
         if not record_type:
             raise EvidenceError("Record rejected: missing 'record_type' field.")
 
-        camera = str(record.get("camera") or "").strip()
-        if not camera:
-            raise EvidenceError(f"Record rejected ({bot}/{record_type}): missing 'camera' evidence field.")
+        store_key = str(record.get("store_key") or "").strip()
+        if not store_key:
+            raise EvidenceError(f"Record rejected ({bot}/{record_type}): missing 'store_key' evidence field.")
+
+        camera_key = str(record.get("camera_key") or "").strip()
+        if not camera_key:
+            raise EvidenceError(f"Record rejected ({bot}/{record_type}): missing 'camera_key' evidence field.")
 
         ts_content = str(record.get("ts_content") or "").strip()
         if not ts_content:
@@ -122,7 +139,10 @@ class EventBus:
             "ts_wall": str(record.get("ts_wall") or datetime.now(timezone.utc).isoformat()),
             "ts_content": ts_content,
             "ts_osd_raw": str(record.get("ts_osd_raw") or "") or None,
-            "camera": camera,
+            "store_key": store_key,
+            "camera_key": camera_key,
+            "camera": camera_key,
+            "layout": str(record.get("layout") or "") or None,
             "bot": bot,
             "record_type": record_type,
             "frame_hash": frame_hash,
@@ -155,17 +175,20 @@ class EventBus:
                 cur = conn.execute(
                     """
                     INSERT INTO events (
-                        event_id, ts_wall, ts_content, ts_osd_raw, camera, bot, record_type,
-                        frame_hash, crop_path, geometry_version, speed_commanded,
-                        speed_observed, trust, dedup_key, payload_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        event_id, ts_wall, ts_content, ts_osd_raw, store_key, camera_key, camera,
+                        layout, bot, record_type, frame_hash, crop_path, geometry_version,
+                        speed_commanded, speed_observed, trust, dedup_key, payload_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         clean["event_id"],
                         clean["ts_wall"],
                         clean["ts_content"],
                         clean["ts_osd_raw"],
+                        clean["store_key"],
+                        clean["camera_key"],
                         clean["camera"],
+                        clean["layout"],
                         clean["bot"],
                         clean["record_type"],
                         clean["frame_hash"],
@@ -198,6 +221,8 @@ class EventBus:
         bot: Optional[str] = None,
         record_type: Optional[str] = None,
         record_types: Optional[Iterable[str]] = None,
+        store_key: Optional[str] = None,
+        camera_key: Optional[str] = None,
         camera: Optional[str] = None,
         since_seq: int = 0,
         limit: int = 500,
@@ -217,9 +242,13 @@ class EventBus:
                 placeholders = ",".join("?" for _ in types_list)
                 clauses.append(f"record_type IN ({placeholders})")
                 params.extend(types_list)
-        if camera:
-            clauses.append("camera = ?")
-            params.append(camera)
+        if store_key:
+            clauses.append("store_key = ?")
+            params.append(store_key)
+        cam_filter = camera_key or camera
+        if cam_filter:
+            clauses.append("camera_key = ?")
+            params.append(cam_filter)
 
         order = "DESC" if desc else "ASC"
         sql = f"SELECT * FROM events WHERE {' AND '.join(clauses)} ORDER BY seq {order} LIMIT ?"
@@ -242,7 +271,10 @@ class EventBus:
             "ts_wall": row["ts_wall"],
             "ts_content": row["ts_content"],
             "ts_osd_raw": row["ts_osd_raw"],
-            "camera": row["camera"],
+            "store_key": row["store_key"],
+            "camera_key": row["camera_key"],
+            "camera": row["camera_key"],
+            "layout": row["layout"],
             "bot": row["bot"],
             "record_type": row["record_type"],
             "frame_hash": row["frame_hash"],

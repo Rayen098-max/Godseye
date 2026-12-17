@@ -75,7 +75,9 @@ def run(ctx) -> None:
                         {
                             "bot": NAME,
                             "record_type": "anomaly",
-                            "camera": ev["camera"],
+                            "store_key": ev["store_key"],
+                            "camera_key": ev["camera_key"],
+                            "layout": ev.get("layout"),
                             "ts_content": ev["ts_content"],
                             "frame_hash": ev.get("frame_hash"),
                             "crop_path": ev.get("crop_path"),
@@ -105,7 +107,9 @@ def run(ctx) -> None:
                             {
                                 "bot": NAME,
                                 "record_type": "anomaly",
-                                "camera": ev["camera"],
+                                "store_key": ev["store_key"],
+                                "camera_key": ev["camera_key"],
+                                "layout": ev.get("layout"),
                                 "ts_content": ev["ts_content"],
                                 "frame_hash": ev.get("frame_hash"),
                                 "crop_path": ev.get("crop_path"),
@@ -134,7 +138,9 @@ def run(ctx) -> None:
                         {
                             "bot": NAME,
                             "record_type": "anomaly",
-                            "camera": ev["camera"],
+                            "store_key": ev["store_key"],
+                            "camera_key": ev["camera_key"],
+                            "layout": ev.get("layout"),
                             "ts_content": ev["ts_content"],
                             "frame_hash": ev.get("frame_hash"),
                             "payload": {

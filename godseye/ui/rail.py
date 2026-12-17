@@ -1,13 +1,14 @@
 """
-Godseye 13-Tile Bot Rail & Separate Day View (FastAPI + Vanilla HTML/JS).
-Pressing a bot tile opens ONLY that bot's lane (config, recent records, evidence crops,
-errors, window replay scrubber, and a single-bot Restart button).
+Godseye 13-Bot + 2-Hardware Rail & Separate Day View (v4, FastAPI + Vanilla HTML/JS).
+- 13 bot tiles + Tablet & USB tiles (15 tiles total)
+- Visible camera-tile mapping bar (mapped / camera_unmapped / stale_calibration)
+- Pressing a bot tile opens ONLY that bot's lane (config, records, crops, errors, replay, single-bot restart)
 """
 import argparse
 import glob
 import importlib
 import os
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Optional
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
@@ -26,17 +27,14 @@ class ConfigUpdate(BaseModel):
 
 
 def load_roster_modules() -> Dict[str, Any]:
-    mods: Dict[str, Any] = {}
-    for name in BOT_ROSTER:
-        mods[name] = importlib.import_module(f"godseye.bots.{name}")
-    return mods
+    return {name: importlib.import_module(f"godseye.bots.{name}") for name in BOT_ROSTER}
 
 
 _HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8"/>
-<title>Godseye — 13-Bot Rail & Day View</title>
+<title>Godseye v4 — 15-Tile Rail & Day View</title>
 <style>
   :root { --bg:#0f172a; --card:#1e293b; --border:#334155; --txt:#e2e8f0; --muted:#94a3b8; --ok:#22c55e; --deg:#f59e0b; --fail:#ef4444; --acc:#38bdf8; }
   body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--txt); }
@@ -44,13 +42,18 @@ _HTML_PAGE = """<!DOCTYPE html>
   .tabs button { background:var(--card); color:var(--txt); border:1px solid var(--border); padding:8px 14px; border-radius:6px; cursor:pointer; margin-left:8px; }
   .tabs button.active { background:var(--acc); color:#0f172a; font-weight:600; }
   main { padding:16px 20px; }
-  .rail { display:grid; grid-template-columns:repeat(auto-fill,minmax(175px,1fr)); gap:10px; margin-bottom:18px; }
-  .tile { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:10px 12px; cursor:pointer; transition:border-color .15s; }
-  .tile:hover, .tile.selected { border-color:var(--acc); }
+  .rail { display:grid; grid-template-columns:repeat(auto-fill,minmax(168px,1fr)); gap:10px; margin-bottom:14px; }
+  .tile { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:10px 12px; cursor:pointer; }
+  .tile.hw { border-style:dashed; cursor:default; }
+  .tile:hover:not(.hw), .tile.selected { border-color:var(--acc); }
   .tile-top { display:flex; align-items:center; justify-content:space-between; font-weight:700; text-transform:capitalize; }
   .dot { width:10px; height:10px; border-radius:50%; display:inline-block; }
   .dot.ok { background:var(--ok); } .dot.degraded { background:var(--deg); } .dot.failed { background:var(--fail); }
   .meta { font-size:11px; color:var(--muted); margin-top:4px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .cam-bar { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:14px; }
+  .cam-pill { font-size:11px; padding:5px 10px; border-radius:6px; background:var(--card); border:1px solid var(--border); }
+  .cam-pill.camera_unmapped { border-color:var(--fail); background:#450a0a; }
+  .cam-pill.stale_calibration { border-color:var(--deg); background:#451a03; }
   .panel { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:16px; }
   .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
   textarea { width:100%; min-height:200px; background:#0b1220; color:#e2e8f0; border:1px solid var(--border); border-radius:6px; padding:8px; font-family:monospace; font-size:12px; }
@@ -67,9 +70,9 @@ _HTML_PAGE = """<!DOCTYPE html>
 </head>
 <body>
 <header>
-  <div><strong>GODSEYE</strong> <span style="color:var(--muted);font-size:13px;">13-Bot Local CCTV Brain</span></div>
+  <div><strong>GODSEYE v4</strong> <span style="color:var(--muted);font-size:13px;">Tablet 12-Up Camera-Keyed Brain</span></div>
   <div class="tabs">
-    <button id="tab-rail" class="active" onclick="showTab('rail')">Bot Rail (Fix)</button>
+    <button id="tab-rail" class="active" onclick="showTab('rail')">Bot & Link Rail (Fix)</button>
     <button id="tab-day" onclick="showTab('day')">Day View (Read)</button>
   </div>
 </header>
@@ -77,6 +80,7 @@ _HTML_PAGE = """<!DOCTYPE html>
   <div id="alerts-box"></div>
   <section id="view-rail">
     <div id="rail" class="rail"></div>
+    <div id="cam-bar" class="cam-bar"></div>
     <div id="lane" class="panel"><em>Click any bot tile above to inspect its lane.</em></div>
   </section>
   <section id="view-day" class="hidden"></section>
@@ -97,15 +101,31 @@ async function refreshRail() {
   const res = await fetch('/api/rail');
   const data = await res.json();
   const rail = document.getElementById('rail');
-  rail.innerHTML = data.tiles.map(t => `
+  const hwHtml = (data.hardware_tiles || []).map(h => `
+    <div class="tile hw">
+      <div class="tile-top"><span>${h.name}</span><span class="dot ${h.state}"></span></div>
+      <div class="meta">${h.summary || ''}</div>
+      <div class="meta" title="${h.detail}">${h.detail || ''}</div>
+    </div>
+  `).join('');
+  const botHtml = data.tiles.map(t => `
     <div class="tile ${t.name===selectedBot?'selected':''}" onclick="selectBot('${t.name}')">
       <div class="tile-top"><span>${t.name}</span><span class="dot ${t.state}"></span></div>
       <div class="meta">q:${t.queue_depth} | ${t.last_run ? t.last_run.slice(11,19) : 'never'}</div>
       <div class="meta" title="${t.last_error || t.detail}">${t.last_error || t.detail}</div>
     </div>
   `).join('');
+  rail.innerHTML = hwHtml + botHtml;
+
+  const cb = document.getElementById('cam-bar');
+  cb.innerHTML = (data.camera_tiles || []).map(c => `
+    <div class="cam-pill ${c.status}">
+      <strong>${c.tile_key}</strong>: ${c.store_key}/${c.camera_key} (${c.status}${c.status==='mapped'?' v'+c.version:''})
+    </div>
+  `).join('');
+
   const ab = document.getElementById('alerts-box');
-  ab.innerHTML = (data.alerts && data.alerts.length) ? `<div class="alert-banner"><strong>Theoden Alerts:</strong> ${data.alerts.slice(-3).map(a=>`[${a.camera}] ${a.kind}: ${a.message}`).join(' | ')}</div>` : '';
+  ab.innerHTML = (data.alerts && data.alerts.length) ? `<div class="alert-banner"><strong>Theoden Alerts:</strong> ${data.alerts.slice(-3).map(a=>`[${a.store_key}/${a.camera_key}] ${a.kind}: ${a.message}`).join(' | ')}</div>` : '';
 }
 
 async function selectBot(name) {
@@ -131,7 +151,7 @@ async function selectBot(name) {
         <pre style="font-size:12px;color:#fca5a5;">${(d.errors||[]).join('\\n') || 'None'}</pre>
       </div>
       <div>
-        <h4>Evidence Crops & Window Replay (${replayItems.length} frames/events)</h4>
+        <h4>Evidence Crops & Window Replay (${replayItems.length})</h4>
         <div class="crops">
           ${(d.evidence_crops||[]).map(c => `<img src="/api/crop?path=${encodeURIComponent(c)}" title="${c}" onclick="window.open(this.src)"/>`).join('') || '<span style="color:var(--muted)">No crops yet</span>'}
         </div>
@@ -140,8 +160,8 @@ async function selectBot(name) {
           <div id="replay-view" style="font-size:12px;margin-top:6px;"></div>
         </div>
         <h4 style="margin-top:14px;">Recent Records</h4>
-        <table><thead><tr><th>Seq</th><th>TS Content</th><th>Cam</th><th>Type</th><th>Trust</th></tr></thead>
-        <tbody>${(d.recent_records||[]).slice(-10).reverse().map(r=>`<tr><td>${r.seq||''}</td><td>${r.ts_content}</td><td>${r.camera}</td><td>${r.record_type}</td><td>${r.trust}</td></tr>`).join('')}</tbody></table>
+        <table><thead><tr><th>Seq</th><th>TS</th><th>Store/Cam</th><th>Layout</th><th>Type</th></tr></thead>
+        <tbody>${(d.recent_records||[]).slice(-10).reverse().map(r=>`<tr><td>${r.seq||''}</td><td>${r.ts_content}</td><td>${r.store_key}/${r.camera_key}</td><td>${r.layout||''}</td><td>${r.record_type}</td></tr>`).join('')}</tbody></table>
       </div>
     </div>
   `;
@@ -152,7 +172,7 @@ function showReplay(idx) {
   const it = replayItems[idx];
   if (!it) return;
   const img = it.crop_path ? `<img src="/api/crop?path=${encodeURIComponent(it.crop_path)}" style="max-height:130px;display:block;margin-bottom:6px;"/>` : '';
-  document.getElementById('replay-view').innerHTML = `${img}<code>${it.ts_content} | ${it.camera} | ${it.record_type} | ${JSON.stringify(it.payload)}</code>`;
+  document.getElementById('replay-view').innerHTML = `${img}<code>${it.ts_content} | ${it.store_key}/${it.camera_key} | ${it.record_type} | ${JSON.stringify(it.payload)}</code>`;
 }
 
 async function saveCfg(name) {
@@ -171,13 +191,13 @@ async function loadDay() {
   const d = await res.json();
   document.getElementById('view-day').innerHTML = `
     <div class="panel">
-      <h3>Day Summary — Coverage: ${d.coverage_pct ?? 'N/A'}% | Chunks: ${d.chunks ?? 0} | Missing Cameras: ${(d.missing_cameras||[]).join(', ') || 'None'}</h3>
+      <h3>Day Summary — Coverage: ${d.coverage_pct ?? 'N/A'}% | Layouts: ${(d.layouts_used||[]).join(', ') || 'N/A'}</h3>
       <h4>Gaps (${(d.gaps||[]).length})</h4>
-      <table><thead><tr><th>Camera</th><th>Start</th><th>End</th><th>Cause</th></tr></thead>
-      <tbody>${(d.gaps||[]).map(g=>`<tr><td>${g.camera}</td><td>${g.start_ts}</td><td>${g.end_ts||''}</td><td>${g.cause}</td></tr>`).join('') || '<tr><td colspan="4">No gaps</td></tr>'}</tbody></table>
+      <table><thead><tr><th>Start</th><th>End</th><th>Cameras</th><th>Cause</th></tr></thead>
+      <tbody>${(d.gaps||[]).map(g=>`<tr><td>${g.start_ts}</td><td>${g.end_ts||''}</td><td>${(g.cameras||[]).join(', ')}</td><td>${g.cause}</td></tr>`).join('') || '<tr><td colspan="4">No gaps</td></tr>'}</tbody></table>
       <h4 style="margin-top:16px;">Verified Visits (${(d.visits||[]).length})</h4>
-      <table><thead><tr><th>Customer</th><th>Group</th><th>Day</th><th>Mins</th><th>3-Min Exc</th><th>Scenarios</th><th>Unverifiable</th></tr></thead>
-      <tbody>${(d.visits||[]).map(v=>`<tr><td>${v.customer_id}</td><td>${v.group_id}</td><td>${v.day_type}</td><td>${v.duration_minutes}</td><td>${v.is_3min_exception}</td><td>${(v.scenarios_triggered||[]).join(', ')}</td><td>${v.unverifiable}</td></tr>`).join('') || '<tr><td colspan="7">No completed visits yet</td></tr>'}</tbody></table>
+      <table><thead><tr><th>Store</th><th>Customer</th><th>Group</th><th>Day</th><th>Mins</th><th>Scenarios</th><th>Unverifiable</th></tr></thead>
+      <tbody>${(d.visits||[]).map(v=>`<tr><td>${v.store_key||''}</td><td>${v.customer_id}</td><td>${v.group_id}</td><td>${v.day_type}</td><td>${v.duration_minutes}</td><td>${(v.scenarios_triggered||[]).join(', ')}</td><td>${v.unverifiable}</td></tr>`).join('') || '<tr><td colspan="7">No completed visits yet</td></tr>'}</tbody></table>
       <h4 style="margin-top:16px;">Gandalf Weekly Per-Bot Rejection Rate (Trust Score)</h4>
       <pre>${JSON.stringify(d.rejection_rates || {}, null, 2)}</pre>
     </div>
@@ -198,7 +218,7 @@ def create_app(
     restart_cb: Optional[Callable[[str], Dict[str, Any]]] = None,
     crops_root: str = "data/crops",
 ) -> FastAPI:
-    app = FastAPI(title="Godseye 13-Bot Rail")
+    app = FastAPI(title="Godseye v4 Rail")
     mods = bot_modules or load_roster_modules()
 
     @app.get("/", response_class=HTMLResponse)
@@ -224,8 +244,32 @@ def create_app(
                     "restart_count": row.get("restart_count", 0),
                 }
             )
+
+        # Build Tablet & USB hardware tiles from Gimli's telemetry
+        gimli_mod = mods.get("gimli")
+        gimli_m = (health_rows.get("gimli", {}).get("metrics") or (gimli_mod.health().get("metrics") if gimli_mod else {})) or {}
+        t_tel = gimli_m.get("tablet", {})
+        usb_ok = bool(t_tel.get("usb_connected", False))
+        adb_st = t_tel.get("adb_state", "offline")
+        hardware_tiles = [
+            {
+                "name": "tablet",
+                "state": "ok" if usb_ok else "degraded",
+                "summary": f"fps:{t_tel.get('mirror_fps', 0)} bat:{t_tel.get('battery_pct', '?')}%",
+                "detail": f"temp:{t_tel.get('temp_c', '?')}C pkg:{t_tel.get('foreground_package', '') or 'none'}",
+            },
+            {
+                "name": "usb",
+                "state": "ok" if usb_ok else "failed",
+                "summary": f"adb:{adb_st}",
+                "detail": t_tel.get("last_error") or ("USB mirror ready" if usb_ok else "Cable/ADB disconnected"),
+            },
+        ]
+
+        elrond_mod = mods.get("elrond")
+        cam_tiles = (health_rows.get("elrond", {}).get("metrics") or (elrond_mod.health().get("metrics") if elrond_mod else {})).get("tiles", [])
         alerts = [r["payload"] for r in bus.query(bot="theoden", record_type="human_alert", limit=20, desc=True)]
-        return {"tiles": tiles, "alerts": list(reversed(alerts))}
+        return {"tiles": tiles, "hardware_tiles": hardware_tiles, "camera_tiles": cam_tiles, "alerts": list(reversed(alerts))}
 
     @app.get("/api/bots/{bot_name}/lane")
     def api_bot_lane(bot_name: str):
@@ -240,7 +284,9 @@ def create_app(
             {
                 "seq": r.get("seq"),
                 "ts_content": r.get("ts_content"),
-                "camera": r.get("camera"),
+                "store_key": r.get("store_key"),
+                "camera_key": r.get("camera_key"),
+                "layout": r.get("layout"),
                 "record_type": r.get("record_type"),
                 "crop_path": r.get("crop_path"),
                 "frame_hash": r.get("frame_hash"),
@@ -294,8 +340,7 @@ def create_app(
         rej_rates = gandalf_mod.health().get("metrics", {}).get("rejection_rate_by_bot", {}) if gandalf_mod else {}
         return {
             "coverage_pct": cov.get("coverage_pct"),
-            "chunks": cov.get("chunks", 0),
-            "missing_cameras": cov.get("missing_cameras", []),
+            "layouts_used": cov.get("layouts_used", []),
             "gaps": gaps,
             "visits": visits,
             "rejection_rates": rej_rates,
@@ -313,7 +358,7 @@ def _find_latest_db() -> tuple[str, str]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Godseye 13-Bot UI Rail Server")
+    parser = argparse.ArgumentParser(description="Godseye v4 15-Tile UI Rail Server")
     parser.add_argument("--db", default=None)
     parser.add_argument("--jsonl", default=None)
     parser.add_argument("--host", default="127.0.0.1")

@@ -7,9 +7,32 @@
   "resume_verify_timeout_wall_sec": 12.0,
   "max_recovery_attempts": 3,
   "expected_day_hours": 11.5,
-  "default_speed": 16,
-  "occupied_speed": 4,
+  "stores": [
+    "andheri_lux",
+    "bandra_west"
+  ],
+  "default_layout": "12up",
+  "default_speed": 8,
+  "tracked_layout": "4up",
   "tracked_speed": 2,
+  "tablet_app_package": "",
+  "tablet_app_activity": "",
+  "tablet_controls": {
+    "play_pause_xy": null,
+    "playback_tab_xy": null,
+    "layout_12up_xy": null,
+    "layout_4up_xy": null,
+    "layout_1up_xy": null,
+    "speed_buttons": {},
+    "store_buttons": {},
+    "timeline_bar_bbox": null,
+    "grid_roi_norm": [
+      0.0,
+      0.0,
+      1.0,
+      1.0
+    ]
+  },
   "motion_spike_threshold": 0.06,
   "whitelisted_dialogs": [
     "tip",

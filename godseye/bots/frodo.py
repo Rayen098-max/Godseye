@@ -1,7 +1,8 @@
 """
-Frodo - The Customer Bot.
+Frodo - The Customer Bot (v4).
 Owns one journey record stream per visitor: entry, zone_enter, zone_exit, dwell, exit, revisit.
-Must never describe staff. Emits waiting_on if upstream dependencies are missing/stopped.
+Resolves zones inside the camera's true video rectangle (tilerect) via Elrond's registry
+and emits zero zone claims for unmapped, unmarked, or stale cameras. Never describes staff.
 """
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -18,7 +19,6 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "group_merge_window_sec": 4.0,
     "crops_root": "data/crops",
     "save_zone_crops": True,
-    "critical_8pt_zones": ["Sleep_Lab", "Mattress_Zone", "Mattress_Recommender_T", "Foot_Massager", "Bedding"],
 }
 
 _RUNTIME: Dict[str, Any] = {
@@ -29,10 +29,10 @@ _RUNTIME: Dict[str, Any] = {
     "group_counter": 0,
     "last_entry_ts": None,
     "current_group_id": "GRP-001",
-    "identity_map": {},          # (camera, track_id) -> identity_id
+    "identity_map": {},
     "staff_ids": set(),
-    "id_to_customer": {},        # identity_id -> customer_id
-    "customers": {},             # customer_id -> state dict
+    "id_to_customer": {},
+    "customers": {},
     "recent_records": [],
     "errors": [],
 }
@@ -56,6 +56,16 @@ def health() -> Dict[str, Any]:
     }
 
 
+def _lookup_camera_zones(frame, skey: str, ckey: str, resolved_tiles: Dict[str, Any]):
+    for tkey, info in resolved_tiles.items():
+        if info.get("store_key") == skey and info.get("camera_key") == ckey:
+            tile = frame.tiles.get(tkey) if frame else None
+            vx, vy, vw, vh = info.get("video_rect", (0, 0, 640, 360))
+            crop = (tile[vy : vy + vh, vx : vx + vw] if (tile is not None and vw > 0 and vh > 0) else tile)
+            return crop, vw or 640, vh or 360, info.get("zones", []), info.get("status", "camera_unmapped")
+    return None, 640, 360, [], "camera_unmapped"
+
+
 def run(ctx) -> None:
     cfg = ctx.config.get_all()
     missing_deps: List[str] = []
@@ -70,7 +80,8 @@ def run(ctx) -> None:
             {
                 "bot": NAME,
                 "record_type": "waiting_on",
-                "camera": "GRID",
+                "store_key": ctx.store_name,
+                "camera_key": "GRID",
                 "ts_content": ts_c,
                 "frame_hash": fhash,
                 "payload": {"waiting_on": missing_deps},
@@ -81,12 +92,11 @@ def run(ctx) -> None:
         ctx.bus.update_health("degraded", _RUNTIME["detail"])
         return
 
-    # Sync identity map & staff exclusions from the log
     for ir in ctx.bus.read(bot="gollum", record_types=["identity_merge", "identity_split"], since_seq=0, limit=500):
         tid = ir["payload"].get("track_id")
         iid = ir["payload"].get("identity_id")
         if tid is not None and iid:
-            _RUNTIME["identity_map"][(ir["camera"], int(tid))] = iid
+            _RUNTIME["identity_map"][(ir["store_key"], ir["camera_key"], int(tid))] = iid
 
     for sr in ctx.bus.read(bot="sam", record_type="staff_present", since_seq=0, limit=500):
         iid = sr["payload"].get("identity_id")
@@ -94,9 +104,7 @@ def run(ctx) -> None:
             _RUNTIME["staff_ids"].add(iid)
 
     tracks = ctx.bus.read(bot="legolas", record_type="track", since_seq=_RUNTIME["last_seq"], limit=300)
-    geo_map = ctx.shared_runtime.get("geometry_map") or {"doors": {}, "zones": {}}
-    doors_by_cam = geo_map.get("doors", {})
-    zones_by_cam = geo_map.get("zones", {})
+    resolved_tiles = ctx.shared_runtime.get("resolved_tiles", {})
     frame = ctx.current_frame
     min_dwell = float(cfg.get("min_dwell_sec", 3.0))
     exit_timeout = float(cfg.get("exit_timeout_sec", 30.0))
@@ -105,13 +113,14 @@ def run(ctx) -> None:
     latest_ts_seen = None
     for tr in tracks:
         _RUNTIME["last_seq"] = max(_RUNTIME["last_seq"], tr["seq"])
-        cam = tr["camera"]
+        skey = tr["store_key"]
+        ckey = tr["camera_key"]
         tid = tr["payload"].get("track_id")
         if tid is None:
             continue
-        iid = _RUNTIME["identity_map"].get((cam, int(tid)), f"{cam}:{tid}")
+        iid = _RUNTIME["identity_map"].get((skey, ckey, int(tid)), f"{skey}:{ckey}:{tid}")
         if iid in _RUNTIME["staff_ids"]:
-            continue  # Never describe staff
+            continue
 
         ts_c = tr["ts_content"]
         latest_ts_seen = ts_c
@@ -121,19 +130,20 @@ def run(ctx) -> None:
         if len(bbox) != 4:
             continue
 
-        # Image dimensions for normalized polygon test
-        if frame is not None and cam in getattr(frame, "quads", {}):
-            qh, qw = frame.quads[cam].shape[:2]
-        else:
-            qw, qh = 640, 360
-        cx, cy = (bbox[0] + bbox[2]) / 2.0, bbox[3]
+        video_crop, vw, vh, cam_zones, m_status = _lookup_camera_zones(frame, skey, ckey, resolved_tiles)
+        # Do NOT produce any zone claims for unmarked, unmapped, or stale cameras
+        if m_status != "mapped" or not cam_zones:
+            continue
 
-        in_door = any(point_in_poly((cx, cy), poly, qw, qh) for poly in doors_by_cam.get(cam, {}).values())
+        cx, cy = (bbox[0] + bbox[2]) / 2.0, bbox[3]
+        door_zones = [z for z in cam_zones if z.get("type") == "door" or z["name"].lower() == "door"]
+        sop_zones = [z for z in cam_zones if z.get("type") not in ("door", "ignore") and z["name"].lower() not in ("door", "ignore")]
+
+        in_door = any(point_in_poly((cx, cy), z["polygon_norm"], vw, vh) for z in door_zones)
 
         cid = _RUNTIME["id_to_customer"].get(iid)
         if cid is None:
             if not in_door and not tr["payload"].get("allow_floor_entry"):
-                # Wait for door trigger unless floor-entry flag is set
                 continue
             _RUNTIME["cust_counter"] += 1
             cid = f"CUST-{_RUNTIME['cust_counter']:03d}"
@@ -146,27 +156,31 @@ def run(ctx) -> None:
                 "customer_id": cid,
                 "group_id": _RUNTIME["current_group_id"],
                 "identity_id": iid,
+                "store_key": skey,
                 "active": True,
                 "has_entered_floor": not in_door,
                 "entry_ts": ts_c,
                 "last_seen_ts": ts_c,
-                "last_camera": cam,
+                "last_camera": ckey,
                 "last_hash": fhash,
-                "zone_enter_ts": {},  # zone_name -> ts_str
+                "last_layout": tr.get("layout"),
+                "zone_enter_ts": {},
                 "dwell_emitted": set(),
             }
             rec = ctx.bus.write(
                 {
                     "bot": NAME,
                     "record_type": "entry",
-                    "camera": cam,
+                    "store_key": skey,
+                    "camera_key": ckey,
+                    "layout": tr.get("layout"),
                     "ts_content": ts_c,
                     "frame_hash": fhash,
                     "geometry_version": tr.get("geometry_version"),
                     "speed_commanded": tr.get("speed_commanded"),
                     "speed_observed": tr.get("speed_observed"),
                     "trust": tr.get("trust", "high"),
-                    "payload": {"customer_id": cid, "group_id": _RUNTIME["current_group_id"], "identity_id": iid},
+                    "payload": {"customer_id": cid, "group_id": _RUNTIME["current_group_id"], "identity_id": iid, "mapping_status": m_status},
                 }
             )
             if rec:
@@ -174,29 +188,32 @@ def run(ctx) -> None:
 
         cust = _RUNTIME["customers"][cid]
         if not cust["active"]:
-            # Re-entry of previously exited identity -> revisit
             cust["active"] = True
             cust["last_seen_ts"] = ts_c
             rec = ctx.bus.write(
                 {
                     "bot": NAME,
                     "record_type": "revisit",
-                    "camera": cam,
+                    "store_key": skey,
+                    "camera_key": ckey,
+                    "layout": tr.get("layout"),
                     "ts_content": ts_c,
                     "frame_hash": fhash,
                     "geometry_version": tr.get("geometry_version"),
                     "speed_commanded": tr.get("speed_commanded"),
                     "speed_observed": tr.get("speed_observed"),
                     "trust": tr.get("trust", "high"),
-                    "payload": {"customer_id": cid, "group_id": cust["group_id"], "identity_id": iid},
+                    "payload": {"customer_id": cid, "group_id": cust["group_id"], "identity_id": iid, "mapping_status": m_status},
                 }
             )
             if rec:
                 _RUNTIME["recent_records"] = (_RUNTIME["recent_records"] + [rec])[-40:]
 
         cust["last_seen_ts"] = ts_c
-        cust["last_camera"] = cam
+        cust["last_camera"] = ckey
         cust["last_hash"] = fhash
+        cust["last_layout"] = tr.get("layout")
+
         if not in_door:
             cust["has_entered_floor"] = True
         elif in_door and cust["has_entered_floor"]:
@@ -207,24 +224,26 @@ def run(ctx) -> None:
                     {
                         "bot": NAME,
                         "record_type": "exit",
-                        "camera": cam,
+                        "store_key": skey,
+                        "camera_key": ckey,
+                        "layout": tr.get("layout"),
                         "ts_content": ts_c,
                         "frame_hash": fhash,
                         "geometry_version": tr.get("geometry_version"),
                         "speed_commanded": tr.get("speed_commanded"),
                         "speed_observed": tr.get("speed_observed"),
                         "trust": tr.get("trust", "high"),
-                        "payload": {"customer_id": cid, "group_id": cust["group_id"], "reason": "door_exit"},
+                        "payload": {"customer_id": cid, "group_id": cust["group_id"], "reason": "door_exit", "mapping_status": m_status},
                     }
                 )
                 if rec:
                     _RUNTIME["recent_records"] = (_RUNTIME["recent_records"] + [rec])[-40:]
                 continue
 
-        # Zone enter / exit / dwell checks
         inside_now = set()
-        for zname, poly in zones_by_cam.get(cam, {}).items():
-            if point_in_poly((cx, cy), poly, qw, qh):
+        for z in sop_zones:
+            zname = z["name"]
+            if point_in_poly((cx, cy), z["polygon_norm"], vw, vh):
                 inside_now.add(zname)
                 if zname not in cust["zone_enter_ts"]:
                     cust["zone_enter_ts"][zname] = ts_c
@@ -232,14 +251,16 @@ def run(ctx) -> None:
                         {
                             "bot": NAME,
                             "record_type": "zone_enter",
-                            "camera": cam,
+                            "store_key": skey,
+                            "camera_key": ckey,
+                            "layout": tr.get("layout"),
                             "ts_content": ts_c,
                             "frame_hash": fhash,
                             "geometry_version": tr.get("geometry_version"),
                             "speed_commanded": tr.get("speed_commanded"),
                             "speed_observed": tr.get("speed_observed"),
                             "trust": tr.get("trust", "high"),
-                            "payload": {"customer_id": cid, "group_id": cust["group_id"], "zone": zname},
+                            "payload": {"customer_id": cid, "group_id": cust["group_id"], "zone": zname, "mapping_status": m_status},
                         }
                     )
                     if rec:
@@ -250,14 +271,16 @@ def run(ctx) -> None:
                 if dwell_sec >= min_dwell and zname not in cust["dwell_emitted"]:
                     cust["dwell_emitted"].add(zname)
                     crop_path = None
-                    if cfg.get("save_zone_crops", True) and frame is not None and cam in getattr(frame, "quads", {}):
-                        crop_bgr = crop_box_padded(frame.quads[cam], bbox, pad=50)
-                        crop_path, fhash = save_evidence_crop(crop_bgr, cfg.get("crops_root", "data/crops"), ctx.date_str, NAME, cam, ts_c)
+                    if cfg.get("save_zone_crops", True) and video_crop is not None:
+                        crop_bgr = crop_box_padded(video_crop, bbox, pad=50)
+                        crop_path, fhash = save_evidence_crop(crop_bgr, cfg.get("crops_root", "data/crops"), ctx.date_str, NAME, f"{skey}_{ckey}", ts_c)
                     rec = ctx.bus.write(
                         {
                             "bot": NAME,
                             "record_type": "dwell",
-                            "camera": cam,
+                            "store_key": skey,
+                            "camera_key": ckey,
+                            "layout": tr.get("layout"),
                             "ts_content": ts_c,
                             "frame_hash": fhash,
                             "crop_path": crop_path,
@@ -265,44 +288,35 @@ def run(ctx) -> None:
                             "speed_commanded": tr.get("speed_commanded"),
                             "speed_observed": tr.get("speed_observed"),
                             "trust": tr.get("trust", "high"),
-                            "payload": {
-                                "customer_id": cid,
-                                "group_id": cust["group_id"],
-                                "zone": zname,
-                                "dwell_sec": round(dwell_sec, 1),
-                            },
+                            "payload": {"customer_id": cid, "group_id": cust["group_id"], "zone": zname, "dwell_sec": round(dwell_sec, 1), "mapping_status": m_status},
                         }
                     )
                     if rec:
                         _RUNTIME["recent_records"] = (_RUNTIME["recent_records"] + [rec])[-40:]
 
-        # Check zone_exit for zones no longer occupied on this camera
+        cam_znames = {z["name"] for z in sop_zones}
         for zname in list(cust["zone_enter_ts"].keys()):
-            if zname in zones_by_cam.get(cam, {}) and zname not in inside_now:
+            if zname in cam_znames and zname not in inside_now:
                 z_start = _parse_iso(cust["zone_enter_ts"].pop(zname)) or t_sec
                 rec = ctx.bus.write(
                     {
                         "bot": NAME,
                         "record_type": "zone_exit",
-                        "camera": cam,
+                        "store_key": skey,
+                        "camera_key": ckey,
+                        "layout": tr.get("layout"),
                         "ts_content": ts_c,
                         "frame_hash": fhash,
                         "geometry_version": tr.get("geometry_version"),
                         "speed_commanded": tr.get("speed_commanded"),
                         "speed_observed": tr.get("speed_observed"),
                         "trust": tr.get("trust", "high"),
-                        "payload": {
-                            "customer_id": cid,
-                            "group_id": cust["group_id"],
-                            "zone": zname,
-                            "dwell_sec": round(max(0.0, t_sec - z_start), 1),
-                        },
+                        "payload": {"customer_id": cid, "group_id": cust["group_id"], "zone": zname, "dwell_sec": round(max(0.0, t_sec - z_start), 1), "mapping_status": m_status},
                     }
                 )
                 if rec:
                     _RUNTIME["recent_records"] = (_RUNTIME["recent_records"] + [rec])[-40:]
 
-    # Timeout inactive customers when content clock advances
     if latest_ts_seen:
         now_c = _parse_iso(latest_ts_seen) or 0.0
         for cid, cust in _RUNTIME["customers"].items():
@@ -314,7 +328,9 @@ def run(ctx) -> None:
                         {
                             "bot": NAME,
                             "record_type": "exit",
-                            "camera": cust["last_camera"],
+                            "store_key": cust["store_key"],
+                            "camera_key": cust["last_camera"],
+                            "layout": cust.get("last_layout"),
                             "ts_content": latest_ts_seen,
                             "frame_hash": cust["last_hash"],
                             "payload": {"customer_id": cid, "group_id": cust["group_id"], "reason": "timeout"},

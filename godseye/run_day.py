@@ -1,7 +1,7 @@
 """
-Overnight Entry Point: One Store, One Date.
-Supervises all 13 isolated bots (or Phase 1 subset via --phase 1)
-and optionally serves the 13-tile FastAPI rail UI on http://127.0.0.1:8765.
+Overnight Entry Point (v4):
+Supports 12-up 2-store USB tablet triage and 4up/1up tracked passes,
+plus legacy desktop window fallback (`--backend window`).
 """
 import argparse
 import importlib
@@ -9,7 +9,7 @@ import signal
 import threading
 import time
 from datetime import datetime
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 import cv2
 
 from godseye.bots import (
@@ -21,9 +21,8 @@ from godseye.core.bus import EventBus
 from godseye.core.capture import CaptureManager
 from godseye.core.clock import ClockNormalizer
 
-PHASE1_BOTS = [elrond, bilbo, legolas]
 FULL_PIPELINE_ORDER = [
-    gimli, elrond, bilbo, legolas,
+    gimli, bilbo, elrond, legolas,
     gollum, sam, frodo, aragorn,
     sauron, gandalf, saruman, treebeard, theoden,
 ]
@@ -43,32 +42,32 @@ def _reset_bot_runtime(mod: Any) -> None:
 
 
 def run_day_session(
-    store_name: str,
+    stores: List[str],
     date_str: str,
-    phase: str = "full",
+    backend: str = "tablet",
+    layout: str = "12up",
     max_ticks: Optional[int] = None,
     test_image: Optional[str] = None,
     tick_sleep: float = 0.05,
     start_ui: bool = False,
     ui_port: int = 8765,
 ) -> EventBus:
-    bots = PHASE1_BOTS if str(phase) == "1" else FULL_PIPELINE_ORDER
-    for mod in bots:
+    for mod in FULL_PIPELINE_ORDER:
         validate_bot_contract(mod)
 
+    primary_store = stores[0] if stores else "andheri_lux"
+    slug = "_".join(stores) if stores else primary_store
     bus = EventBus(
-        db_path=f"data/{store_name}_{date_str}_events.db",
-        jsonl_path=f"data/{store_name}_{date_str}_events.jsonl",
+        db_path=f"data/{slug}_{date_str}_events.db",
+        jsonl_path=f"data/{slug}_{date_str}_events.jsonl",
     )
-    capture = CaptureManager(check_foreground=(test_image is None))
+    capture = CaptureManager(backend=backend, layout=layout, check_foreground=(test_image is None))
     clock = ClockNormalizer()
-    shared_runtime: Dict[str, Any] = {}
+    shared_runtime: Dict[str, Any] = {"requested_layout": layout}
 
     static_img = cv2.imread(test_image) if test_image else None
     if test_image and static_img is None:
         raise FileNotFoundError(f"Test image not found: {test_image}")
-    if static_img is not None and static_img.shape[:2] == (794, 1280):
-        static_img = static_img[74:, :]
 
     if static_img is not None:
         class _NoOpDriver:
@@ -77,7 +76,9 @@ def run_day_session(
             def set_speed(self, speed, cfg): return True
             def seek_to_content_ts(self, target_ts, cfg): return True
             def enter_remote_playback(self, cfg): return True
-            def restart_ivms(self, cfg): return True
+            def restart_app(self, cfg): return True
+            def set_layout(self, layout, cfg): return True
+            def select_stores(self, stores, cfg): return True
         shared_runtime["bilbo_driver"] = _NoOpDriver()
 
     ctxs = {
@@ -85,15 +86,15 @@ def run_day_session(
             mod.NAME,
             bus,
             getattr(mod, "DEFAULT_CONFIG", {}),
-            store_name,
+            primary_store,
             date_str,
             capture=capture,
             clock=clock,
             shared_runtime=shared_runtime,
         )
-        for mod in bots
+        for mod in FULL_PIPELINE_ORDER
     }
-    mod_map = {m.NAME: m for m in bots}
+    mod_map = {m.NAME: m for m in FULL_PIPELINE_ORDER}
     restart_lock = threading.Lock()
 
     def restart_single_bot(bot_name: str) -> Dict[str, Any]:
@@ -103,91 +104,85 @@ def run_day_session(
                 _reset_bot_runtime(mod_map[bot_name])
                 bus.update_health(bot_name, state="ok", detail="Single-bot restart complete", increment_restart=True)
                 return {"status": "restarted", "bot": bot_name}
-        return {"status": "not_in_phase", "bot": bot_name}
+        return {"status": "not_found", "bot": bot_name}
 
     if start_ui:
         from godseye.ui.rail import create_app
         import uvicorn
         app = create_app(bus, bot_modules=mod_map, restart_cb=restart_single_bot)
-        ui_thread = threading.Thread(
+        threading.Thread(
             target=lambda: uvicorn.run(app, host="127.0.0.1", port=ui_port, log_level="warning"),
             daemon=True,
-        )
-        ui_thread.start()
-        print(f"Godseye 13-Bot Rail UI listening at http://127.0.0.1:{ui_port}")
+        ).start()
+        print(f"Godseye v4 15-Tile Rail UI listening at http://127.0.0.1:{ui_port}")
 
     running = True
-
-    def _stop(signum, frame):
-        nonlocal running
-        running = False
-
-    signal.signal(signal.SIGINT, _stop)
-    signal.signal(signal.SIGTERM, _stop)
-
+    signal.signal(signal.SIGINT, lambda s, f: None)
     ticks = 0
     last_cf = None
+
     try:
         while running:
-            cf = capture.frame_from_grid_image(static_img) if static_img is not None else capture.grab()
-            last_cf = cf
+            cf = capture.frame_from_grid_image(static_img, layout=layout) if static_img is not None else capture.grab()
+            if cf is not None:
+                last_cf = cf
             for ctx in ctxs.values():
                 ctx.current_frame = cf
 
-            for name in [m.NAME for m in bots]:
+            for name in [m.NAME for m in FULL_PIPELINE_ORDER]:
                 with restart_lock:
                     mod = mod_map[name]
                 try:
                     mod.run(ctxs[name])
                 except Exception as exc:
-                    # One bot failing degrades ONLY its own output
                     bus.update_health(name, state="failed", detail=f"Exception: {exc}", last_error=str(exc))
 
             ticks += 1
             if ticks == 1 or ticks % 10 == 0:
-                bh = mod_map["bilbo"].health()
+                bh = mod_map["bilbo"].health()["metrics"]
+                eh = mod_map["elrond"].health()["metrics"]
                 lh = mod_map["legolas"].health()
                 print(
-                    f"[tick {ticks}] bilbo={bh['metrics']['sm_state']} "
-                    f"cmd={bh['metrics']['speed_commanded']}x obs={bh['metrics']['speed_observed']} "
-                    f"| legolas={lh['detail']} det={lh['metrics']['detections_total']}",
+                    f"[tick {ticks}] layout={bh['layout']} cmd={bh['speed_commanded']}x obs={bh['speed_observed']} "
+                    f"| elrond unmapped={eh['unmapped_count']} stale={eh['stale_count']} | {lh['detail']}",
                     flush=True,
                 )
             if max_ticks is not None and ticks >= max_ticks:
                 break
-            if mod_map["bilbo"].health()["metrics"]["sm_state"] in ("DAY_DONE", "HALT"):
+            if mod_map["bilbo"].health()["metrics"]["sm_state"] in ("DONE", "HALT"):
                 break
             time.sleep(tick_sleep)
     finally:
-        if last_cf is not None and mod_map["bilbo"].health()["metrics"]["sm_state"] not in ("DAY_DONE", "HALT"):
+        if last_cf is not None and mod_map["bilbo"].health()["metrics"]["sm_state"] not in ("DONE", "HALT"):
             ts_c = shared_runtime.get("ts_content_grid") or datetime.now().isoformat(timespec="seconds")
             mod_map["bilbo"].finish_day(ctxs["bilbo"], ts_c, last_cf.grid_hash)
-        if "gandalf" in mod_map:
-            shared_runtime["close_session"] = True
-            for tail_bot in ("gandalf", "saruman", "treebeard", "theoden"):
-                if tail_bot in mod_map:
-                    try:
-                        mod_map[tail_bot].run(ctxs[tail_bot])
-                    except Exception as exc:
-                        bus.update_health(tail_bot, state="failed", detail=str(exc), last_error=str(exc))
+        shared_runtime["close_session"] = True
+        for tail_bot in ("gandalf", "saruman", "treebeard", "theoden"):
+            try:
+                mod_map[tail_bot].run(ctxs[tail_bot])
+            except Exception as exc:
+                bus.update_health(tail_bot, state="failed", detail=str(exc), last_error=str(exc))
     return bus
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Godseye Overnight Day Runner")
-    parser.add_argument("--store", default="Andheri_Lux")
+    parser = argparse.ArgumentParser(description="Godseye v4 Overnight Day Runner")
+    parser.add_argument("--stores", default="andheri_lux,bandra_west", help="Comma-separated store_keys")
     parser.add_argument("--date", default=datetime.now().strftime("%Y-%m-%d"))
-    parser.add_argument("--phase", default="full", choices=["1", "full"])
+    parser.add_argument("--backend", default="tablet", choices=["tablet", "window"])
+    parser.add_argument("--layout", default="12up", choices=["12up", "4up", "1up"])
     parser.add_argument("--max-ticks", type=int, default=None)
-    parser.add_argument("--image", default=None, help="Optional static 2x2 image for dry-run")
-    parser.add_argument("--ui", action="store_true", help="Serve the 13-tile FastAPI UI rail on port 8765")
+    parser.add_argument("--image", default=None, help="Optional static mirror image for dry-run")
+    parser.add_argument("--ui", action="store_true", help="Serve the 15-tile FastAPI UI rail on port 8765")
     parser.add_argument("--ui-port", type=int, default=8765)
     args = parser.parse_args()
 
+    stores = [s.strip().lower() for s in args.stores.split(",") if s.strip()]
     run_day_session(
-        args.store,
-        args.date,
-        phase=args.phase,
+        stores=stores,
+        date_str=args.date,
+        backend=args.backend,
+        layout=args.layout,
         max_ticks=args.max_ticks,
         test_image=args.image,
         start_ui=args.ui,

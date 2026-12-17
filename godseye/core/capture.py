@@ -1,20 +1,24 @@
 """
-iVMS-4200 Capture Wrapper:
-- Wraps ivms_capture.iVMSScreenCapture without breaking existing scripts
-- Extracts 4 quadrants, computes frame hashes, motion energy, occlusion checks,
-  OpenD3D 24586 flat-grey/OCR detection, and saves JPEG evidence crops only.
+Unified Capture Contract & Backend Router:
+`CaptureManager.grab()` returns a `CaptureFrame` consumed by all downstream bots.
+Delegates to either `TabletCaptureBackend` (v4 USB scrcpy mirror, default)
+or `WindowCaptureBackend` (legacy iVMS-4200 desktop capture fallback).
 """
-import ctypes
 import hashlib
 import os
 import time
-from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Tuple
+from dataclasses import dataclass, field
+from typing import Dict, Optional, Tuple
 import cv2
 import numpy as np
 
-from ivms_capture import iVMSScreenCapture
-from godseye.core.clock import ocr_text_region
+from godseye.core.capture_tablet import TabletCaptureBackend
+from godseye.core.capture_window import (
+    WindowCaptureBackend,
+    bring_ivms_to_front,
+    check_ivms_foreground,
+    detect_opend3d_quadrant,
+)
 
 
 def compute_frame_hash(img_bgr: np.ndarray) -> str:
@@ -27,7 +31,7 @@ def save_evidence_crop(
     crops_root: str,
     date_str: str,
     bot_name: str,
-    camera: str,
+    camera_key: str,
     ts_tag: str,
     quality: int = 85,
 ) -> Tuple[str, str]:
@@ -36,95 +40,10 @@ def save_evidence_crop(
     os.makedirs(out_dir, exist_ok=True)
     fhash = compute_frame_hash(img_bgr)
     safe_ts = ts_tag.replace(":", "-").replace(" ", "_")
-    fname = f"{camera}_{safe_ts}_{fhash}.jpg"
+    fname = f"{camera_key}_{safe_ts}_{fhash}.jpg"
     fpath = os.path.join(out_dir, fname)
     cv2.imwrite(fpath, img_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
     return fpath, fhash
-
-
-def check_ivms_foreground(window_keyword: str = "iVMS-4200") -> Tuple[bool, str]:
-    """Checks via Win32 API whether iVMS-4200 is the active foreground window."""
-    try:
-        user32 = ctypes.windll.user32
-        hwnd = user32.GetForegroundWindow()
-        if not hwnd:
-            return False, "No active foreground window"
-        length = user32.GetWindowTextLengthW(hwnd)
-        buf = ctypes.create_unicode_buffer(length + 1)
-        user32.GetWindowTextW(hwnd, buf, length + 1)
-        title = buf.value or ""
-        if window_keyword.lower() in title.lower():
-            return True, title
-        return False, f"Foreground window is '{title}'"
-    except Exception as e:
-        return True, f"Win32 check unavailable ({e})"
-
-
-def bring_ivms_to_front(window_keyword: str = "iVMS-4200", min_w: int = 600, min_h: int = 400) -> Optional[Dict[str, int]]:
-    """Reliably restores and foregrounds the main iVMS-4200 window on Windows."""
-    try:
-        import pygetwindow as gw
-        wins = [w for w in gw.getWindowsWithTitle(window_keyword) if w.width >= min_w and w.height >= min_h]
-        if not wins:
-            return None
-        win = max(wins, key=lambda w: w.width * w.height)
-        hwnd = getattr(win, "_hWnd", None)
-        if hwnd:
-            user32 = ctypes.windll.user32
-            kernel32 = ctypes.windll.kernel32
-            SW_RESTORE = 9
-            if user32.IsIconic(hwnd):
-                user32.ShowWindow(hwnd, SW_RESTORE)
-            fg_hwnd = user32.GetForegroundWindow()
-            cur_tid = kernel32.GetCurrentThreadId()
-            fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
-            target_tid = user32.GetWindowThreadProcessId(hwnd, None)
-            if fg_tid and fg_tid != cur_tid:
-                user32.AttachThreadInput(cur_tid, fg_tid, True)
-            if target_tid and target_tid != cur_tid:
-                user32.AttachThreadInput(cur_tid, target_tid, True)
-            user32.BringWindowToTop(hwnd)
-            user32.SetForegroundWindow(hwnd)
-            if fg_tid and fg_tid != cur_tid:
-                user32.AttachThreadInput(cur_tid, fg_tid, False)
-            if target_tid and target_tid != cur_tid:
-                user32.AttachThreadInput(cur_tid, target_tid, False)
-            time.sleep(0.6)
-        else:
-            if win.isMinimized:
-                win.restore()
-            win.activate()
-            time.sleep(0.6)
-        return {
-            "left": max(0, win.left),
-            "top": max(0, win.top),
-            "width": win.width,
-            "height": win.height,
-        }
-    except Exception:
-        return None
-
-
-def detect_opend3d_quadrant(
-    quad_bgr: np.ndarray,
-    ocr_fn: Optional[Callable[[np.ndarray], Tuple[str, float]]] = None,
-) -> Tuple[bool, str]:
-    """Detects OpenD3D ErrMsgErrorCode24586 via flat-grey signature + optional OCR."""
-    gray = cv2.cvtColor(quad_bgr, cv2.COLOR_BGR2GRAY)
-    std = float(np.std(gray))
-    mean = float(np.mean(gray))
-    # Flat grey error panel typically has very low variance across most of the quadrant
-    is_flat_grey = std < 14.0 and 30.0 <= mean <= 165.0
-    if not is_flat_grey:
-        return False, ""
-
-    text, _ = ocr_text_region(quad_bgr, (0.05, 0.25, 0.95, 0.75), ocr_fn=ocr_fn)
-    lower = text.lower()
-    if any(tok in lower for tok in ("opend3d", "24586", "playback failed", "errmsg")):
-        return True, text.strip()
-    if std < 5.0:
-        return True, f"Flat grey frame (std={std:.2f}, mean={mean:.1f})"
-    return False, ""
 
 
 @dataclass
@@ -132,100 +51,141 @@ class CaptureFrame:
     wall_ts: float
     full_bgr: np.ndarray
     grid_hash: str
-    quads: Dict[str, np.ndarray]
-    quad_hashes: Dict[str, str]
-    motion_ratios: Dict[str, float]
-    foreground_ok: bool
-    foreground_detail: str
-    window_rect: Dict[str, int]
+    layout: str = "12up"
+    tiles: Dict[str, np.ndarray] = field(default_factory=dict)
+    tile_hashes: Dict[str, str] = field(default_factory=dict)
+    tile_rects: Dict[str, Tuple[int, int, int, int]] = field(default_factory=dict)
+    video_rects: Dict[str, Tuple[int, int, int, int]] = field(default_factory=dict)
+    motion_ratios: Dict[str, float] = field(default_factory=dict)
+    link_ok: bool = True
+    link_detail: str = "ok"
+    mirror_fps: float = 0.0
+    window_rect: Dict[str, int] = field(default_factory=dict)
+
+    # Backwards-compatible aliases preserved for the CaptureFrame seam
+    @property
+    def quads(self) -> Dict[str, np.ndarray]:
+        return self.tiles
+
+    @property
+    def quad_hashes(self) -> Dict[str, str]:
+        return self.tile_hashes
+
+    @property
+    def foreground_ok(self) -> bool:
+        return self.link_ok
+
+    @property
+    def foreground_detail(self) -> str:
+        return self.link_detail
 
 
 class CaptureManager:
-    CAMERAS = list(iVMSScreenCapture.CAMERA_NAMES)
-
     def __init__(
         self,
-        window_keyword: str = "iVMS-4200",
+        backend: str = "tablet",
+        layout: str = "12up",
+        tablet_link=None,
         grid_crop_norm: Tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0),
         motion_threshold: float = 0.012,
         check_foreground: bool = True,
+        window_keyword: str = "iVMS-4200",
     ):
-        self.window_keyword = window_keyword
-        self.grid_crop_norm = grid_crop_norm
+        self.backend_name = backend
+        self.layout = layout
         self.motion_threshold = motion_threshold
-        self.check_foreground = check_foreground
-        self.raw_capture = iVMSScreenCapture(window_keyword=window_keyword, motion_threshold=motion_threshold)
         self._prev_gray: Dict[str, np.ndarray] = {}
 
-    def focus_and_rect(self) -> Dict[str, int]:
-        rect = bring_ivms_to_front(self.window_keyword)
-        if rect:
-            return rect
-        return self.raw_capture.focus_ivms_window()
+        if backend == "window":
+            self.backend = WindowCaptureBackend(
+                window_keyword=window_keyword,
+                grid_crop_norm=grid_crop_norm,
+                motion_threshold=motion_threshold,
+                check_foreground=check_foreground,
+            )
+            self.layout = "4up"
+        else:
+            self.backend = TabletCaptureBackend(
+                tablet_link=tablet_link,
+                layout=layout,
+                grid_roi_norm=grid_crop_norm,
+            )
 
-    def _slice_grid(self, full_bgr: np.ndarray) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
-        h, w = full_bgr.shape[:2]
-        x1 = max(0, int(self.grid_crop_norm[0] * w))
-        y1 = max(0, int(self.grid_crop_norm[1] * h))
-        x2 = min(w, int(self.grid_crop_norm[2] * w))
-        y2 = min(h, int(self.grid_crop_norm[3] * h))
-        grid = full_bgr[y1:y2, x1:x2]
-        gh, gw = grid.shape[:2]
-        mid_y, mid_x = gh // 2, gw // 2
-        quads = {
-            self.CAMERAS[0]: grid[0:mid_y, 0:mid_x],
-            self.CAMERAS[1]: grid[0:mid_y, mid_x:gw],
-            self.CAMERAS[2]: grid[mid_y:gh, 0:mid_x],
-            self.CAMERAS[3]: grid[mid_y:gh, mid_x:gw],
-        }
-        return grid, quads
+    def set_layout(self, layout: str) -> None:
+        self.layout = layout
+        if isinstance(self.backend, TabletCaptureBackend):
+            self.backend.set_layout(layout)
 
-    def _motion_ratio(self, cam: str, frame_bgr: np.ndarray) -> float:
+    def _motion_ratio(self, key: str, frame_bgr: np.ndarray) -> float:
         small = cv2.resize(frame_bgr, (160, 90))
         gray = cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), (5, 5), 0)
-        prev = self._prev_gray.get(cam)
-        self._prev_gray[cam] = gray
+        prev = self._prev_gray.get(key)
+        self._prev_gray[key] = gray
         if prev is None:
             return 1.0
         diff = cv2.absdiff(prev, gray)
         return float(np.count_nonzero(diff > 20) / diff.size)
 
-    def grab(self) -> CaptureFrame:
-        wall_ts = time.time()
-        rect = self.focus_and_rect() if self.check_foreground else {"left": 0, "top": 0, "width": 1920, "height": 1080}
-        fg_ok, fg_detail = check_ivms_foreground(self.window_keyword) if self.check_foreground else (True, "ok")
+    def grab(self) -> Optional[CaptureFrame]:
+        if isinstance(self.backend, WindowCaptureBackend):
+            full_bgr, wall_ts, fg_ok, fg_detail, rect = self.backend.grab_raw()
+            grid_bgr, tiles, trects, vrects = self.backend.slice_tiles(full_bgr)
+            lay = "4up"
+            mirror_fps = 0.0
+        else:
+            full_bgr, wall_ts, fg_ok, fg_detail, mirror_fps = self.backend.grab_raw()
+            if full_bgr is None:
+                return None
+            grid_bgr, tiles, trects, vrects = self.backend.slice_tiles(full_bgr, layout=self.layout)
+            rect = {"left": 0, "top": 0, "width": full_bgr.shape[1], "height": full_bgr.shape[0]}
+            lay = self.layout
 
-        raw = np.array(self.raw_capture.sct.grab(rect))
-        full_bgr = cv2.cvtColor(raw, cv2.COLOR_BGRA2BGR)
-        grid_bgr, quads = self._slice_grid(full_bgr)
         grid_hash = compute_frame_hash(grid_bgr)
-        quad_hashes = {cam: compute_frame_hash(q) for cam, q in quads.items()}
-        motion_ratios = {cam: self._motion_ratio(cam, q) for cam, q in quads.items()}
+        tile_hashes = {k: compute_frame_hash(t) for k, t in tiles.items()}
+        motion_ratios = {k: self._motion_ratio(k, t) for k, t in tiles.items()}
 
         return CaptureFrame(
             wall_ts=wall_ts,
             full_bgr=full_bgr,
             grid_hash=grid_hash,
-            quads=quads,
-            quad_hashes=quad_hashes,
+            layout=lay,
+            tiles=tiles,
+            tile_hashes=tile_hashes,
+            tile_rects=trects,
+            video_rects=vrects,
             motion_ratios=motion_ratios,
-            foreground_ok=fg_ok,
-            foreground_detail=fg_detail,
+            link_ok=fg_ok,
+            link_detail=fg_detail,
+            mirror_fps=mirror_fps,
             window_rect=rect,
         )
 
-    def frame_from_grid_image(self, grid_bgr: np.ndarray, wall_ts: Optional[float] = None) -> CaptureFrame:
-        """Builds a CaptureFrame from an in-memory 2x2 grid image (useful for benchmarks & tests)."""
-        wall_ts = wall_ts or time.time()
-        _, quads = self._slice_grid(grid_bgr)
+    def frame_from_grid_image(
+        self,
+        grid_bgr: np.ndarray,
+        wall_ts: Optional[float] = None,
+        layout: Optional[str] = None,
+    ) -> CaptureFrame:
+        wall_ts = wall_ts if wall_ts is not None else time.time()
+        lay = layout or self.layout
+        if isinstance(self.backend, WindowCaptureBackend):
+            _, tiles, trects, vrects = self.backend.slice_tiles(grid_bgr)
+            lay = "4up"
+        else:
+            _, tiles, trects, vrects = self.backend.slice_tiles(grid_bgr, layout=lay)
+
         return CaptureFrame(
             wall_ts=wall_ts,
             full_bgr=grid_bgr,
             grid_hash=compute_frame_hash(grid_bgr),
-            quads=quads,
-            quad_hashes={cam: compute_frame_hash(q) for cam, q in quads.items()},
-            motion_ratios={cam: self._motion_ratio(cam, q) for cam, q in quads.items()},
-            foreground_ok=True,
-            foreground_detail="synthetic-or-file",
+            layout=lay,
+            tiles=tiles,
+            tile_hashes={k: compute_frame_hash(t) for k, t in tiles.items()},
+            tile_rects=trects,
+            video_rects=vrects,
+            motion_ratios={k: self._motion_ratio(k, t) for k, t in tiles.items()},
+            link_ok=True,
+            link_detail="synthetic-or-file",
+            mirror_fps=15.0,
             window_rect={"left": 0, "top": 0, "width": grid_bgr.shape[1], "height": grid_bgr.shape[0]},
         )

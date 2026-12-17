@@ -1,61 +1,35 @@
 """
-Elrond - Layout and Geometry Bot.
-Owns the store map: door polygons, object zones, camera-to-zone mapping, and geometry version stamping.
+Elrond - Camera Registry & Layout Geometry Bot (v4).
+Owns the camera-keyed zone registry: appearance fingerprints (pHash + ORB),
+OSD label confirmation, drift detection, and video-rectangle rescaling via tilerect.
 """
-import hashlib
-import json
-import os
 from datetime import datetime, timezone
 from typing import Any, Dict
 
-from calibrate_zones import DEFAULT_ZONES
-from geometry_sheet import GeometrySheetManager
+from godseye.core.clock import read_tile_osd_label
+from godseye.core.registry import CameraRegistry
 
 NAME = "elrond"
-OWNS = "Owns the store map: door polygons, object zones, camera-to-zone mapping, and geometry calibration versioning."
+OWNS = "Owns the camera-keyed zone registry: fingerprints, OSD label confirmation, drift checks, and video-rect rescaling."
 
 DEFAULT_CONFIG: Dict[str, Any] = {
-    "geometry_xlsx_path": "geometry_sheet.xlsx",
-    "fallback_doors": {
-        "Camera_11": {"Door_Entrance": [[0.10, 0.05], [0.35, 0.05], [0.35, 0.25], [0.10, 0.25]]}
-    },
-    "critical_8pt_zones": ["Sleep_Lab", "Mattress_Zone", "Mattress_Recommender_T", "Foot_Massager"],
+    "registry_root": None,  # Defaults to godseye/registry
+    "match_threshold": 0.58,
+    "drift_threshold": 0.42,
+    "min_margin": 0.06,
 }
 
 _RUNTIME: Dict[str, Any] = {
     "state": "ok",
     "detail": "Not yet loaded",
-    "last_version": None,
-    "last_geometry": None,
-    "last_error": "",
+    "registry": None,
+    "last_tile_status": {},   # tile_key -> (status, store_key, camera_key, version)
+    "tile_summary": [],
+    "unmapped_count": 0,
+    "stale_count": 0,
     "recent_records": [],
+    "errors": [],
 }
-
-
-def _compute_geometry_hash(geo: Dict[str, Any]) -> str:
-    serializable = {
-        "doors": geo.get("doors", {}),
-        "zones": geo.get("zones", {}),
-        "cre_suits": [
-            {"name": s.get("name"), "hist": [round(float(x), 4) for x in s.get("hist", [])]}
-            for s in geo.get("cre_suits", [])
-        ],
-    }
-    raw = json.dumps(serializable, sort_keys=True).encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()[:12]
-
-
-def _load_geometry(store_name: str, xlsx_path: str, fallback_doors: Dict[str, Any]) -> tuple[Dict[str, Any], bool]:
-    if os.path.exists(xlsx_path):
-        try:
-            mgr = GeometrySheetManager(xlsx_path)
-            geo = mgr.load_store_geometry(store_name)
-            if not geo.get("doors"):
-                geo["doors"] = fallback_doors
-            return geo, True
-        except ValueError:
-            pass
-    return {"doors": fallback_doors, "zones": DEFAULT_ZONES, "cre_suits": []}, False
 
 
 def health() -> Dict[str, Any]:
@@ -63,88 +37,152 @@ def health() -> Dict[str, Any]:
         "state": _RUNTIME["state"],
         "detail": _RUNTIME["detail"],
         "metrics": {
-            "geometry_version": _RUNTIME["last_version"],
-            "last_error": _RUNTIME["last_error"],
+            "unmapped_count": _RUNTIME["unmapped_count"],
+            "stale_count": _RUNTIME["stale_count"],
+            "tiles": list(_RUNTIME["tile_summary"]),
         },
     }
 
 
 def run(ctx) -> None:
     cfg = ctx.config.get_all()
-    xlsx_path = cfg.get("geometry_xlsx_path", "geometry_sheet.xlsx")
-    fallback_doors = cfg.get("fallback_doors", DEFAULT_CONFIG["fallback_doors"])
-    geo, calibrated = _load_geometry(ctx.store_name, xlsx_path, fallback_doors)
-
-    geo_hash = _compute_geometry_hash(geo)
-    prev_hash = ctx.bus.get_state("last_geo_hash")
-    rev = int(ctx.bus.get_state("version_counter", 0))
+    reg: CameraRegistry = ctx.shared_runtime.get("camera_registry")
+    if reg is None:
+        root = cfg.get("registry_root")
+        reg = CameraRegistry(root) if root else CameraRegistry()
+        ctx.shared_runtime["camera_registry"] = reg
+    _RUNTIME["registry"] = reg
 
     frame = ctx.current_frame
-    frame_hash = getattr(frame, "grid_hash", None) if frame is not None else None
-    ts_content = ctx.shared_runtime.get("ts_content_grid") or datetime.now(timezone.utc).isoformat(timespec="seconds")
+    if frame is None:
+        _RUNTIME["state"] = "degraded"
+        _RUNTIME["detail"] = "No CaptureFrame in context"
+        ctx.bus.update_health("degraded", _RUNTIME["detail"], last_error="missing_frame")
+        return
 
-    if prev_hash != geo_hash:
-        rev += 1
-        version_id = f"v{rev}-{geo_hash}"
-        ctx.bus.set_state("last_geo_hash", geo_hash)
-        ctx.bus.set_state("version_counter", rev)
-        ctx.bus.set_state("current_geometry_version", version_id)
+    ts_c = ctx.shared_runtime.get("ts_content_grid") or datetime.now(timezone.utc).isoformat(timespec="seconds")
+    ocr_label_fn = ctx.shared_runtime.get("ocr_label_fn")
+    match_thr = float(cfg.get("match_threshold", 0.58))
+    drift_thr = float(cfg.get("drift_threshold", 0.42))
+    min_margin = float(cfg.get("min_margin", 0.06))
 
-        # Must carry evidence (camera, ts_content, frame_hash/crop_path)
-        ev_hash = frame_hash or f"geo-{geo_hash}"
-        serializable_geo = {
-            "doors": geo.get("doors", {}),
-            "zones": geo.get("zones", {}),
-            "cre_suit_names": [s.get("name") for s in geo.get("cre_suits", [])],
-            "calibrated": calibrated,
-        }
-        rec = ctx.bus.write(
-            {
-                "bot": NAME,
-                "record_type": "geometry_version",
-                "camera": "GRID",
-                "ts_content": ts_content,
-                "frame_hash": ev_hash,
-                "geometry_version": version_id,
-                "trust": "high" if calibrated else "low",
-                "payload": {
-                    "store": ctx.store_name,
-                    "version": version_id,
-                    "calibrated": calibrated,
-                    "doors_count": sum(len(v) for v in geo.get("doors", {}).values()),
-                    "zones_count": sum(len(v) for v in geo.get("zones", {}).values()),
-                    "cre_suits_count": len(geo.get("cre_suits", [])),
-                    "map": serializable_geo,
-                },
-            }
+    resolved_tiles: Dict[str, Dict[str, Any]] = {}
+    summary = []
+    unmapped = 0
+    stale = 0
+
+    for tkey, tile_bgr in frame.tiles.items():
+        vrect = frame.video_rects.get(tkey, (0, 0, tile_bgr.shape[1], tile_bgr.shape[0]))
+        if ocr_label_fn is not None:
+            lbl_txt = ocr_label_fn(tkey, tile_bgr)
+        else:
+            vx, vy, vw, vh = vrect
+            crop = tile_bgr[vy : vy + vh, vx : vx + vw] if (vw > 0 and vh > 0) else tile_bgr
+            lbl_txt, _ = read_tile_osd_label(crop)
+
+        m = reg.resolve_tile(
+            tile_bgr,
+            video_rect=vrect,
+            ocr_label=lbl_txt,
+            match_threshold=match_thr,
+            drift_threshold=drift_thr,
+            min_margin=min_margin,
         )
-        if rec:
-            _RUNTIME["recent_records"] = (_RUNTIME["recent_records"] + [rec])[-25:]
+
+        if m.status == "camera_unmapped":
+            unmapped += 1
+        elif m.status == "stale_calibration":
+            stale += 1
+
+        ver_tag = f"v{m.version}"
+        resolved_tiles[tkey] = {
+            "tile_key": tkey,
+            "status": m.status,
+            "store_key": m.store_key,
+            "camera_key": m.camera_key,
+            "version": m.version,
+            "geometry_version": ver_tag,
+            "confidence": m.confidence,
+            "appearance_score": m.appearance_score,
+            "label_agreed": m.label_agreed,
+            "video_rect": m.video_rect,
+            "zones": m.rescaled_zones,
+            "reason": m.reason,
+        }
+        summary.append({
+            "tile_key": tkey,
+            "status": m.status,
+            "store_key": m.store_key,
+            "camera_key": m.camera_key,
+            "version": m.version,
+            "confidence": m.confidence,
+        })
+
+        sig = (m.status, m.store_key, m.camera_key, m.version, frame.layout)
+        if _RUNTIME["last_tile_status"].get(tkey) != sig:
+            _RUNTIME["last_tile_status"][tkey] = sig
+            fhash = frame.tile_hashes.get(tkey) or frame.grid_hash
+            rec = ctx.bus.write(
+                {
+                    "bot": NAME,
+                    "record_type": "tile_mapping",
+                    "store_key": m.store_key if m.store_key != "unmapped" else ctx.store_name,
+                    "camera_key": m.camera_key if m.camera_key != "unmapped" else tkey,
+                    "layout": frame.layout,
+                    "ts_content": ts_c,
+                    "frame_hash": fhash,
+                    "geometry_version": ver_tag,
+                    "trust": "high" if m.status == "mapped" else "low",
+                    "payload": {
+                        "tile_key": tkey,
+                        "status": m.status,
+                        "store_key": m.store_key,
+                        "camera_key": m.camera_key,
+                        "version": m.version,
+                        "confidence": m.confidence,
+                        "label_osd": lbl_txt,
+                        "label_agreed": m.label_agreed,
+                        "video_rect": list(m.video_rect),
+                        "zones_count": len(m.rescaled_zones),
+                        "reason": m.reason,
+                    },
+                }
+            )
+            if rec:
+                _RUNTIME["recent_records"] = (_RUNTIME["recent_records"] + [rec])[-40:]
+
+            if m.status in ("camera_unmapped", "stale_calibration"):
+                ctx.bus.write(
+                    {
+                        "bot": NAME,
+                        "record_type": "alert_request",
+                        "store_key": m.store_key if m.store_key != "unmapped" else ctx.store_name,
+                        "camera_key": m.camera_key if m.camera_key != "unmapped" else tkey,
+                        "layout": frame.layout,
+                        "ts_content": ts_c,
+                        "frame_hash": fhash,
+                        "payload": {
+                            "kind": "unmapped_tiles",
+                            "severity": "medium",
+                            "message": f"{tkey} is {m.status} ({m.reason})",
+                            "tile_key": tkey,
+                            "status": m.status,
+                        },
+                    }
+                )
+
+    ctx.shared_runtime["resolved_tiles"] = resolved_tiles
+    _RUNTIME["tile_summary"] = summary
+    _RUNTIME["unmapped_count"] = unmapped
+    _RUNTIME["stale_count"] = stale
+
+    if unmapped > 0 or stale > 0:
+        _RUNTIME["state"] = "degraded"
+        _RUNTIME["detail"] = f"mapped={len(summary)-unmapped-stale} unmapped={unmapped} stale={stale}"
     else:
-        version_id = f"v{rev}-{geo_hash}"
-
-    ctx.shared_runtime["geometry_version"] = version_id
-    ctx.shared_runtime["geometry_map"] = geo
-
-    _RUNTIME["last_version"] = version_id
-    _RUNTIME["last_geometry"] = geo
-    _RUNTIME["state"] = "ok" if calibrated else "degraded"
-    _RUNTIME["detail"] = (
-        f"Loaded calibrated geometry {version_id} for {ctx.store_name}"
-        if calibrated
-        else f"Store '{ctx.store_name}' uncalibrated; using fallback zones ({version_id})"
-    )
-    _RUNTIME["last_error"] = "" if calibrated else "Uncalibrated store geometry"
-    ctx.bus.update_health(
-        state=_RUNTIME["state"],
-        detail=_RUNTIME["detail"],
-        metrics={
-            "geometry_version": version_id,
-            "calibrated": calibrated,
-            "zones": sum(len(v) for v in geo.get("zones", {}).values()),
-        },
-        last_error=_RUNTIME["last_error"],
-    )
+        _RUNTIME["state"] = "ok"
+        _RUNTIME["detail"] = f"All {len(summary)} tile(s) mapped"
+    ctx.bus.update_health(_RUNTIME["state"], _RUNTIME["detail"], metrics=health()["metrics"])
 
 
 def lane() -> Dict[str, Any]:
@@ -153,6 +191,6 @@ def lane() -> Dict[str, Any]:
         "owns": OWNS,
         "health": health(),
         "recent_records": list(_RUNTIME["recent_records"]),
-        "errors": [_RUNTIME["last_error"]] if _RUNTIME["last_error"] else [],
-        "evidence": [r.get("crop_path") or r.get("frame_hash") for r in _RUNTIME["recent_records"][-10:]],
+        "errors": list(_RUNTIME["errors"][-10:]),
+        "evidence": [r.get("frame_hash") for r in _RUNTIME["recent_records"][-10:]],
     }

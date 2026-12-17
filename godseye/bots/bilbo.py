@@ -1,89 +1,156 @@
 """
-Bilbo - Playback Controller Bot.
-Owns getting footage onto the machine: window focus, Remote Playback, speed, chunk boundaries, and restarts.
-Never interprets a frame for person/SOP content.
+Bilbo - Tablet Playback & Layout Controller Bot (v4).
+Owns the tablet session: open playback, choose stores, set layout (12up / 4up / 1up),
+set & verify speed, seek by content time, switch layouts between passes, and run one
+unexpected-stop watchdog. Zero 5-min chunking, seam overlap, or resume-verify ladder.
 """
 import os
 import subprocess
 import time
-from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional, Tuple
+from datetime import datetime
+from typing import Any, Dict, List, Optional
 
-from godseye.core.capture import check_ivms_foreground, detect_opend3d_quadrant
 from godseye.core.clock import ClockNormalizer, ocr_text_region
 
 NAME = "bilbo"
-OWNS = "Owns getting iVMS-4200 playback onto the machine: focus, Remote Playback, speed, 4:30 chunk cuts, seams, and recovery."
+OWNS = "Owns tablet playback, store selection, layout switching (12up/4up/1up), speed verification, seek, and unexpected-stop recovery."
 
-SPEED_LADDER = [1, 2, 4, 8, 16]
+SPEED_LADDER = [1, 2, 4, 8]
+LAYOUT_ORDER = ["12up", "4up", "1up"]
 
 DEFAULT_CONFIG: Dict[str, Any] = {
-    "planned_cut_wall_sec": 270.0,  # 4:30 proactive cut before ~5:00 player limit
-    "overlap_content_sec": 45.0,    # 30-60s seam overlap
-    "frozen_hash_sec": 2.0,
-    "frozen_osd_sec": 4.0,
-    "resume_verify_min_content_sec": 5.0,
-    "resume_verify_timeout_wall_sec": 12.0,
+    "stores": ["andheri_lux", "bandra_west"],
+    "default_layout": "12up",
+    "default_speed": 8,
+    "tracked_layout": "4up",
+    "tracked_speed": 2,
+    "frozen_hash_sec": 3.0,
+    "frozen_osd_sec": 5.0,
+    "seek_tolerance_sec": 30.0,
     "max_recovery_attempts": 3,
     "expected_day_hours": 11.5,
-    "default_speed": 16,
-    "occupied_speed": 4,
-    "tracked_speed": 2,
-    "motion_spike_threshold": 0.06,
-    "whitelisted_dialogs": ["tip", "notice", "playback finished"],
+    "tablet_app_package": "",
+    "tablet_app_activity": "",
+    "tablet_controls": {
+        "play_pause_xy": None,
+        "playback_tab_xy": None,
+        "layout_12up_xy": None,
+        "layout_4up_xy": None,
+        "layout_1up_xy": None,
+        "speed_buttons": {},
+        "store_buttons": {},
+        "timeline_bar_bbox": None,
+        "grid_roi_norm": [0.0, 0.0, 1.0, 1.0],
+    },
+    # Kept for legacy desktop window fallback
     "ivms_exe_path": r"C:\Program Files (x86)\iVMS-4200 Site\iVMS-4200 Client\iVMS-4200.Framework.C.exe",
-    "vault_service_name": "Godseye-iVMS-4200",
-    "vault_username": "",
     "ui_controls": {
         "play_pause_xy": None,
-        "speed_dropdown_xy": None,
         "speed_up_xy": None,
         "speed_down_xy": None,
         "speed_buttons": {},
         "timeline_bar_bbox": None,
         "remote_playback_tab_xy": None,
-        "progress_end_roi": [0.85, 0.93, 0.99, 0.99],
-        "player_clock_roi": [0.05, 0.93, 0.30, 0.99],
-        "dialog_roi": [0.25, 0.25, 0.75, 0.75],
     },
-    "hotkeys": {
-        "play_pause": "space",
-        "speed_up": None,
-        "speed_down": None,
-    },
+    "hotkeys": {"play_pause": "space"},
 }
 
 _RUNTIME: Dict[str, Any] = {
     "state": "ok",
-    "sm_state": "IDLE",
+    "sm_state": "IDLE",  # IDLE | ARM | CONFIGURE | RUN | SWITCH | DONE | RECOVER | HALT
     "detail": "Idle",
-    "speed_commanded": 1,
+    "layout": "12up",
+    "speed_commanded": 8,
     "speed_observed": None,
-    "chunk_index": 0,
-    "chunk_start_wall": None,
+    "layouts_used": [],
     "last_grid_hash": None,
     "last_hash_change_wall": None,
     "last_content_ts": None,
     "last_content_advance_wall": None,
-    "last_player_clock_text": None,
-    "last_player_clock_wall": None,
     "recovery_attempts": 0,
-    "opend3d_retries": {},
-    "missing_cameras": set(),
     "gaps": [],
     "open_gap": None,
     "active_seconds_covered": 0.0,
     "last_tick_wall": None,
     "last_gimli_seq": 0,
-    "last_relook_seq": 0,
     "throttled_by_gimli": False,
     "recent_records": [],
     "errors": [],
 }
 
 
+class TabletPlaybackDriver:
+    """Drives the Android tablet playback app via ADB TabletLink (preserves 6-verb seam)."""
+
+    def __init__(self, tablet_link=None) -> None:
+        self.tablet_link = tablet_link
+        self.driver_speed = 1
+
+    def click(self, xy: Optional[List[int]]) -> bool:
+        if not xy or len(xy) != 2 or self.tablet_link is None:
+            return False
+        return self.tablet_link.tap(int(xy[0]), int(xy[1]))
+
+    def press_key(self, key_name: Optional[str]) -> bool:
+        if not key_name or self.tablet_link is None:
+            return False
+        keycode = "KEYCODE_MEDIA_PLAY_PAUSE" if key_name == "space" else str(key_name)
+        return self.tablet_link.keyevent(keycode)
+
+    def set_speed(self, speed: int, cfg: Dict[str, Any]) -> bool:
+        btns = cfg.get("tablet_controls", {}).get("speed_buttons", {})
+        xy = btns.get(str(speed))
+        if xy:
+            ok = self.click(xy)
+            if ok:
+                self.driver_speed = speed
+            return ok
+        return False
+
+    def seek_to_content_ts(self, target_ts: datetime, cfg: Dict[str, Any]) -> bool:
+        bar = cfg.get("tablet_controls", {}).get("timeline_bar_bbox")
+        if not bar or len(bar) != 4:
+            return False
+        x1, y1, x2, y2 = bar
+        sec_of_day = target_ts.hour * 3600 + target_ts.minute * 60 + target_ts.second
+        frac = max(0.0, min(1.0, sec_of_day / 86400.0))
+        tx = int(x1 + frac * (x2 - x1))
+        ty = int((y1 + y2) / 2)
+        return self.click([tx, ty])
+
+    def enter_remote_playback(self, cfg: Dict[str, Any]) -> bool:
+        self.driver_speed = 1
+        return self.click(cfg.get("tablet_controls", {}).get("playback_tab_xy"))
+
+    def restart_app(self, cfg: Dict[str, Any]) -> bool:
+        self.driver_speed = 1
+        if self.tablet_link is None:
+            return False
+        pkg = cfg.get("tablet_app_package", "")
+        act = cfg.get("tablet_app_activity", "")
+        if not pkg:
+            return self.tablet_link.connect()
+        self.tablet_link.force_stop_app(pkg)
+        time.sleep(1.0)
+        return self.tablet_link.launch_app(pkg, act or None)
+
+    def set_layout(self, layout: str, cfg: Dict[str, Any]) -> bool:
+        self.driver_speed = 1  # Mobile players reset speed on layout change
+        key = f"layout_{layout}_xy"
+        return self.click(cfg.get("tablet_controls", {}).get(key))
+
+    def select_stores(self, stores: List[str], cfg: Dict[str, Any]) -> bool:
+        smap = cfg.get("tablet_controls", {}).get("store_buttons", {})
+        ok_any = False
+        for s in stores:
+            if s in smap:
+                ok_any = self.click(smap[s]) or ok_any
+                time.sleep(0.2)
+        return ok_any
+
+
 class LiveIVMSDriver:
-    """Drives iVMS-4200 using calibrated UI coordinates, hotkeys, and keyring vault."""
+    """Legacy desktop iVMS-4200 driver preserved for window fallback backend (6-verb seam)."""
 
     def __init__(self) -> None:
         self.driver_speed = 1
@@ -104,84 +171,72 @@ class LiveIVMSDriver:
 
     def set_speed(self, speed: int, cfg: Dict[str, Any]) -> bool:
         ui = cfg.get("ui_controls", {})
-        up_xy = ui.get("speed_up_xy")
-        down_xy = ui.get("speed_down_xy")
+        up_xy, down_xy = ui.get("speed_up_xy"), ui.get("speed_down_xy")
         if up_xy and down_xy and speed in SPEED_LADDER and self.driver_speed in SPEED_LADDER:
-            cur_idx = SPEED_LADDER.index(self.driver_speed)
-            tgt_idx = SPEED_LADDER.index(speed)
-            steps = tgt_idx - cur_idx
+            steps = SPEED_LADDER.index(speed) - SPEED_LADDER.index(self.driver_speed)
             btn = up_xy if steps > 0 else down_xy
             for _ in range(abs(steps)):
                 self.click(btn)
                 time.sleep(0.15)
             self.driver_speed = speed
             return True
-
-        btns = ui.get("speed_buttons", {})
-        target = btns.get(str(speed))
-        if target and len(set(tuple(v) for v in btns.values() if v)) > 1:
-            ok = self.click(target)
-            if ok:
-                self.driver_speed = speed
-            return ok
         return False
 
     def seek_to_content_ts(self, target_ts: datetime, cfg: Dict[str, Any]) -> bool:
         bar = cfg.get("ui_controls", {}).get("timeline_bar_bbox")
         if not bar or len(bar) != 4:
             return False
-        # Map time of day (e.g., 10:30-22:00 or 00:00-24:00) proportionally on calibrated timeline bar
         x1, y1, x2, y2 = bar
-        sec_of_day = target_ts.hour * 3600 + target_ts.minute * 60 + target_ts.second
-        frac = max(0.0, min(1.0, sec_of_day / 86400.0))
-        tx = int(x1 + frac * (x2 - x1))
-        ty = int((y1 + y2) / 2)
-        import pyautogui
-        pyautogui.click(tx, ty)
-        return True
+        frac = max(0.0, min(1.0, (target_ts.hour * 3600 + target_ts.minute * 60 + target_ts.second) / 86400.0))
+        return self.click([int(x1 + frac * (x2 - x1)), int((y1 + y2) / 2)])
 
     def enter_remote_playback(self, cfg: Dict[str, Any]) -> bool:
         self.driver_speed = 1
         return self.click(cfg.get("ui_controls", {}).get("remote_playback_tab_xy"))
 
-    def restart_ivms(self, cfg: Dict[str, Any]) -> bool:
+    def restart_app(self, cfg: Dict[str, Any]) -> bool:
         self.driver_speed = 1
         exe = cfg.get("ivms_exe_path")
         if not exe or not os.path.exists(exe):
             return False
         subprocess.Popen([exe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        time.sleep(5.0)
-        # Try Windows Credential Manager via keyring
-        user = cfg.get("vault_username", "")
-        svc = cfg.get("vault_service_name", "Godseye-iVMS-4200")
-        pwd = None
-        if user:
-            try:
-                import keyring
-                pwd = keyring.get_password(svc, user)
-            except Exception:
-                pwd = os.getenv("IVMS_PASSWORD")
-        if pwd:
-            import pyautogui
-            pyautogui.write(pwd, interval=0.03)
-            pyautogui.press("enter")
+        return True
+
+    def set_layout(self, layout: str, cfg: Dict[str, Any]) -> bool:
+        self.driver_speed = 1
+        return True
+
+    def select_stores(self, stores: List[str], cfg: Dict[str, Any]) -> bool:
         return True
 
 
 def _get_driver(ctx):
     drv = ctx.shared_runtime.get("bilbo_driver")
     if drv is None:
-        drv = LiveIVMSDriver()
+        cap = ctx.capture
+        tlink = getattr(getattr(cap, "backend", None), "tablet_link", None) if cap else None
+        drv = TabletPlaybackDriver(tlink) if tlink is not None else LiveIVMSDriver()
         ctx.shared_runtime["bilbo_driver"] = drv
     return drv
 
 
-def _emit(ctx, record_type: str, camera: str, ts_content: str, frame_hash: str, payload: Dict[str, Any], trust: str = "high") -> None:
+def _emit(
+    ctx,
+    record_type: str,
+    ts_content: str,
+    frame_hash: str,
+    payload: Dict[str, Any],
+    store_key: Optional[str] = None,
+    camera_key: str = "GRID",
+    trust: str = "high",
+) -> None:
     rec = ctx.bus.write(
         {
             "bot": NAME,
             "record_type": record_type,
-            "camera": camera,
+            "store_key": store_key or ctx.store_name,
+            "camera_key": camera_key,
+            "layout": _RUNTIME["layout"],
             "ts_content": ts_content,
             "frame_hash": frame_hash,
             "speed_commanded": float(_RUNTIME["speed_commanded"]),
@@ -194,21 +249,14 @@ def _emit(ctx, record_type: str, camera: str, ts_content: str, frame_hash: str, 
         _RUNTIME["recent_records"] = (_RUNTIME["recent_records"] + [rec])[-40:]
 
 
-def _alert(ctx, kind: str, severity: str, camera: str, ts_content: str, frame_hash: str, message: str, extra: Optional[Dict[str, Any]] = None) -> None:
-    _emit(
-        ctx,
-        "alert_request",
-        camera,
-        ts_content,
-        frame_hash,
-        {"kind": kind, "severity": severity, "message": message, **(extra or {})},
-    )
+def _alert(ctx, kind: str, severity: str, ts_content: str, frame_hash: str, message: str, extra: Optional[Dict[str, Any]] = None) -> None:
+    _emit(ctx, "alert_request", ts_content, frame_hash, {"kind": kind, "severity": severity, "message": message, **(extra or {})})
 
 
-def _open_gap(ctx, camera: str, start_ts: str, cause: str, frame_hash: str) -> None:
+def _open_gap(ctx, start_ts: str, cause: str, frame_hash: str, cameras: List[str]) -> None:
     if _RUNTIME["open_gap"] is None:
-        _RUNTIME["open_gap"] = {"camera": camera, "start_ts": start_ts, "cause": cause}
-        _emit(ctx, "gap", camera, start_ts, frame_hash, {"phase": "start", "start_ts": start_ts, "cause": cause})
+        _RUNTIME["open_gap"] = {"start_ts": start_ts, "cause": cause, "cameras": cameras}
+        _emit(ctx, "gap", start_ts, frame_hash, {"phase": "start", "status": "MISSING", "start_ts": start_ts, "cause": cause, "cameras": cameras})
 
 
 def _close_gap(ctx, end_ts: str, frame_hash: str) -> None:
@@ -216,129 +264,153 @@ def _close_gap(ctx, end_ts: str, frame_hash: str) -> None:
     if g is not None:
         g["end_ts"] = end_ts
         _RUNTIME["gaps"].append(dict(g))
-        _emit(
-            ctx,
-            "gap",
-            g["camera"],
-            end_ts,
-            frame_hash,
-            {"phase": "end", "start_ts": g["start_ts"], "end_ts": end_ts, "cause": g["cause"]},
-        )
+        _emit(ctx, "gap", end_ts, frame_hash, {"phase": "end", "status": "MISSING", "start_ts": g["start_ts"], "end_ts": end_ts, "cause": g["cause"], "cameras": g["cameras"]})
         _RUNTIME["open_gap"] = None
 
 
-def _read_external_directives(ctx) -> Tuple[bool, bool, bool]:
-    """Reads ONLY gimli throttle/pause and re_look_request records from the log."""
-    gimli_recs = ctx.bus.read(bot="gimli", since_seq=_RUNTIME["last_gimli_seq"], limit=50)
-    pause_req = False
-    for r in gimli_recs:
+def _read_gimli_directives(ctx) -> tuple[bool, Optional[str]]:
+    recs = ctx.bus.read(bot="gimli", since_seq=_RUNTIME["last_gimli_seq"], limit=50)
+    drop_layout = None
+    for r in recs:
         _RUNTIME["last_gimli_seq"] = max(_RUNTIME["last_gimli_seq"], r["seq"])
         if r["record_type"] == "throttle":
             _RUNTIME["throttled_by_gimli"] = bool(r["payload"].get("active", True))
-        elif r["record_type"] == "pause_request":
-            pause_req = bool(r["payload"].get("active", True))
-
-    relook_recs = ctx.bus.read(record_type="re_look_request", since_seq=_RUNTIME["last_relook_seq"], limit=20)
-    relook = False
-    for r in relook_recs:
-        _RUNTIME["last_relook_seq"] = max(_RUNTIME["last_relook_seq"], r["seq"])
-        relook = True
-
-    return _RUNTIME["throttled_by_gimli"], pause_req, relook
+        elif r["record_type"] == "drop_layout":
+            drop_layout = r["payload"].get("layout")
+    return _RUNTIME["throttled_by_gimli"], drop_layout
 
 
-def _choose_target_speed(cfg: Dict[str, Any], max_motion: float, throttled: bool, relook: bool, occupied_hint: bool) -> int:
-    if relook:
-        target = int(cfg.get("tracked_speed", 2))
-    elif occupied_hint or max_motion >= float(cfg.get("motion_spike_threshold", 0.06)):
-        target = int(cfg.get("tracked_speed", 2))
-    elif max_motion >= 0.015:
-        target = int(cfg.get("occupied_speed", 4))
-    else:
-        target = int(cfg.get("default_speed", 16))
+def switch_layout_and_speed(
+    ctx,
+    target_layout: str,
+    target_speed: int,
+    ts_content: str,
+    frame_hash: str,
+) -> None:
+    """Switches tablet layout between passes, then re-sets speed & resets speed verification window."""
+    drv = _get_driver(ctx)
+    cfg = ctx.config.get_all()
+    clock: Optional[ClockNormalizer] = ctx.clock
 
-    if throttled and target in SPEED_LADDER:
-        idx = SPEED_LADDER.index(target)
-        target = SPEED_LADDER[max(0, idx - 1)]
-    return target
+    _RUNTIME["sm_state"] = "SWITCH"
+    _RUNTIME["layout"] = target_layout
+    if target_layout not in _RUNTIME["layouts_used"]:
+        _RUNTIME["layouts_used"].append(target_layout)
+
+    if ctx.capture is not None and hasattr(ctx.capture, "set_layout"):
+        ctx.capture.set_layout(target_layout)
+
+    drv.set_layout(target_layout, cfg)
+    _RUNTIME["speed_commanded"] = int(target_speed)
+    _RUNTIME["speed_observed"] = None
+    drv.set_speed(int(target_speed), cfg)
+    if clock is not None:
+        clock.reset_speed_window()
+
+    ctx.shared_runtime["layout"] = target_layout
+    ctx.shared_runtime["speed_commanded"] = _RUNTIME["speed_commanded"]
+    ctx.shared_runtime["speed_observed"] = None
+
+    _emit(
+        ctx,
+        "layout_switch",
+        ts_content,
+        frame_hash,
+        {"layout": target_layout, "speed_commanded": _RUNTIME["speed_commanded"]},
+    )
+    _emit(
+        ctx,
+        "speed_set",
+        ts_content,
+        frame_hash,
+        {"layout": target_layout, "speed_commanded": _RUNTIME["speed_commanded"]},
+    )
+    _RUNTIME["sm_state"] = "RUN"
 
 
-def _recover_step(ctx, drv, cfg: Dict[str, Any], ts_content: str, grid_hash: str, cause: str) -> None:
+def seek_and_verify(ctx, target_ts: datetime, ts_content: str, frame_hash: str) -> bool:
+    """Seeks by content time, re-sets speed, and verifies OSD clock landed within tolerance."""
+    drv = _get_driver(ctx)
+    cfg = ctx.config.get_all()
+    clock: Optional[ClockNormalizer] = ctx.clock
+
+    drv.seek_to_content_ts(target_ts, cfg)
+    drv.set_speed(_RUNTIME["speed_commanded"], cfg)
+    if clock is not None:
+        clock.reset_speed_window()
+    _RUNTIME["speed_observed"] = None
+    ctx.shared_runtime["speed_observed"] = None
+
+    try:
+        osd_dt = datetime.fromisoformat(ts_content)
+        delta = abs((osd_dt - target_ts).total_seconds())
+        accepted = delta <= float(cfg.get("seek_tolerance_sec", 30.0))
+    except Exception:
+        delta = None
+        accepted = False
+
+    _emit(
+        ctx,
+        "seek",
+        ts_content,
+        frame_hash,
+        {"target_ts": target_ts.isoformat(timespec="seconds"), "accepted": accepted, "delta_sec": delta},
+    )
+    return accepted
+
+
+def _watchdog_recover(ctx, drv, cfg: Dict[str, Any], ts_content: str, grid_hash: str, cause: str, cameras: List[str]) -> None:
     _RUNTIME["recovery_attempts"] += 1
     attempt = _RUNTIME["recovery_attempts"]
     max_attempts = int(cfg.get("max_recovery_attempts", 3))
-    _open_gap(ctx, "GRID", ts_content, cause, grid_hash)
-    _emit(ctx, "error", "GRID", ts_content, grid_hash, {"cause": cause, "attempt": attempt})
+    _open_gap(ctx, ts_content, cause, grid_hash, cameras)
+    _emit(ctx, "error", ts_content, grid_hash, {"cause": cause, "attempt": attempt})
 
     if attempt > max_attempts:
         _RUNTIME["sm_state"] = "HALT"
         _RUNTIME["state"] = "failed"
-        _RUNTIME["detail"] = f"Halted after {max_attempts} failed recoveries ({cause})"
+        _RUNTIME["detail"] = f"HALT after {max_attempts} failed recoveries ({cause})"
         _RUNTIME["errors"].append(_RUNTIME["detail"])
-        _alert(ctx, "failed_recovery", "critical", "GRID", ts_content, grid_hash, _RUNTIME["detail"])
+        kind = "cable_loss" if "cable" in cause or "link" in cause else "failed_recovery"
+        _alert(ctx, kind, "critical", ts_content, grid_hash, _RUNTIME["detail"])
+        ctx.bus.update_health("failed", _RUNTIME["detail"], last_error=cause)
         return
 
     _RUNTIME["sm_state"] = "RECOVER"
-    overlap = float(cfg.get("overlap_content_sec", 45.0))
-    last_dt = None
-    if _RUNTIME["last_content_ts"]:
-        try:
-            last_dt = datetime.fromisoformat(_RUNTIME["last_content_ts"]) - timedelta(seconds=overlap)
-        except ValueError:
-            last_dt = None
-
-    # Escalating retry ladder (Section 6.6)
     if attempt == 1:
-        drv.click(cfg["ui_controls"].get("play_pause_xy")) or drv.press_key(cfg["hotkeys"].get("play_pause"))
-        if last_dt:
-            drv.seek_to_content_ts(last_dt, cfg)
+        drv.click(cfg.get("tablet_controls", {}).get("play_pause_xy")) or drv.press_key(cfg["hotkeys"].get("play_pause"))
     elif attempt == 2:
-        drv.press_key(cfg["hotkeys"].get("play_pause"))
         drv.enter_remote_playback(cfg)
-        if last_dt:
-            drv.seek_to_content_ts(last_dt, cfg)
     else:
-        drv.restart_ivms(cfg)
+        drv.restart_app(cfg)
         drv.enter_remote_playback(cfg)
-        if last_dt:
-            drv.seek_to_content_ts(last_dt, cfg)
 
+    drv.set_layout(_RUNTIME["layout"], cfg)
     drv.set_speed(_RUNTIME["speed_commanded"], cfg)
-    _RUNTIME["sm_state"] = "VERIFY"
-    _RUNTIME["verify_start_wall"] = time.time()
-    _RUNTIME["verify_start_content_ts"] = _RUNTIME["last_content_ts"]
+    if ctx.clock is not None:
+        ctx.clock.reset_speed_window()
+    _RUNTIME["sm_state"] = "RUN"
 
 
 def finish_day(ctx, ts_content: str, frame_hash: str) -> Dict[str, Any]:
-    """Closes session (DAY_DONE) and reports coverage % with every gap listed."""
     cfg = ctx.config.get_all()
     if _RUNTIME["open_gap"]:
         _close_gap(ctx, ts_content, frame_hash)
     expected_sec = float(cfg.get("expected_day_hours", 11.5)) * 3600.0
     covered = _RUNTIME["active_seconds_covered"]
     cov_pct = round(min(100.0, (covered / max(1.0, expected_sec)) * 100.0), 2)
-    _RUNTIME["sm_state"] = "DAY_DONE"
+    _RUNTIME["sm_state"] = "DONE"
     payload = {
         "coverage_pct": cov_pct,
         "covered_content_sec": round(covered, 1),
         "expected_day_sec": round(expected_sec, 1),
-        "missing_cameras": sorted(_RUNTIME["missing_cameras"]),
+        "layouts_used": list(_RUNTIME["layouts_used"]),
         "gaps": list(_RUNTIME["gaps"]),
-        "chunks": _RUNTIME["chunk_index"],
     }
-    _emit(ctx, "coverage", "GRID", ts_content, frame_hash, payload)
+    _emit(ctx, "coverage", ts_content, frame_hash, payload)
     if cov_pct < 90.0:
-        _alert(
-            ctx,
-            "coverage_gap_gt_10pct",
-            "critical",
-            "GRID",
-            ts_content,
-            frame_hash,
-            f"Day coverage {cov_pct}% (<90%), {len(_RUNTIME['gaps'])} gap(s)",
-            extra=payload,
-        )
-    ctx.bus.update_health("ok", f"DAY_DONE coverage={cov_pct}%", metrics=payload)
+        _alert(ctx, "coverage_gap_gt_10pct", "critical", ts_content, frame_hash, f"Coverage {cov_pct}% (<90%), {len(_RUNTIME['gaps'])} gap(s)", extra=payload)
+    ctx.bus.update_health("ok", f"DONE coverage={cov_pct}%", metrics=payload)
     return payload
 
 
@@ -348,10 +420,10 @@ def health() -> Dict[str, Any]:
         "detail": _RUNTIME["detail"],
         "metrics": {
             "sm_state": _RUNTIME["sm_state"],
-            "chunk_index": _RUNTIME["chunk_index"],
+            "layout": _RUNTIME["layout"],
             "speed_commanded": _RUNTIME["speed_commanded"],
             "speed_observed": _RUNTIME["speed_observed"],
-            "missing_cameras": sorted(_RUNTIME["missing_cameras"]),
+            "layouts_used": list(_RUNTIME["layouts_used"]),
             "gaps_count": len(_RUNTIME["gaps"]),
         },
     }
@@ -360,278 +432,136 @@ def health() -> Dict[str, Any]:
 def run(ctx) -> None:
     cfg = ctx.config.get_all()
     frame = ctx.current_frame
-    if frame is None:
-        _RUNTIME["state"] = "degraded"
-        _RUNTIME["detail"] = "No CaptureFrame in context"
-        ctx.bus.update_health("degraded", _RUNTIME["detail"], last_error="missing_frame")
+    drv = _get_driver(ctx)
+    clock: Optional[ClockNormalizer] = ctx.clock
+
+    # Handle unexpected USB/mirror link drop (no frame or link_ok=False)
+    if frame is None or not getattr(frame, "link_ok", True):
+        ts_c = ctx.shared_runtime.get("ts_content_grid") or _RUNTIME["last_content_ts"] or datetime.now().isoformat(timespec="seconds")
+        fhash = getattr(frame, "grid_hash", None) or _RUNTIME["last_grid_hash"] or "link-dropped"
+        cause = "cable_loss_or_link_dropped"
+        if _RUNTIME["sm_state"] == "HALT":
+            ctx.bus.update_health("failed", _RUNTIME["detail"], last_error=cause)
+            return
+        _watchdog_recover(ctx, drv, cfg, ts_c, fhash, cause, list(cfg.get("stores", [ctx.store_name])))
         return
 
     if _RUNTIME["sm_state"] == "HALT":
         ctx.bus.update_health("failed", _RUNTIME["detail"], last_error="HALT")
         return
 
-    drv = _get_driver(ctx)
-    clock: Optional[ClockNormalizer] = ctx.clock
     wall_ts = float(frame.wall_ts)
     grid_hash = frame.grid_hash
 
-    # Normalize timestamps for all 4 quadrants
-    cam_times: Dict[str, Dict[str, Any]] = {}
-    ocr_fn = ctx.shared_runtime.get("ocr_fn")
-    for cam, quad in frame.quads.items():
+    # Normalize timestamps across active tiles (ensure ClockNormalizer tracks an active tile key)
+    if clock is not None and frame.tiles and clock.reference_camera not in frame.tiles:
+        clock.set_reference_camera(next(iter(frame.tiles)))
+    tile_times: Dict[str, Dict[str, Any]] = {}
+    for tkey, tile_bgr in frame.tiles.items():
         if clock is not None:
-            cam_times[cam] = clock.normalize(cam, quad, wall_ts, speed_hint=float(_RUNTIME["speed_commanded"]))
+            tile_times[tkey] = clock.normalize(tkey, tile_bgr, wall_ts, speed_hint=float(_RUNTIME["speed_commanded"]))
         else:
-            cam_times[cam] = {"ts_content": datetime.fromtimestamp(wall_ts).isoformat(timespec="seconds"), "trust": "low", "ocr_ok": False}
+            tile_times[tkey] = {"ts_content": datetime.fromtimestamp(wall_ts).isoformat(timespec="seconds"), "trust": "low", "ocr_ok": False}
 
-    ref_cam = clock.reference_camera if clock else "Camera_08"
-    ref_info = cam_times.get(ref_cam, next(iter(cam_times.values())))
+    ref_key = clock.reference_camera if (clock and clock.reference_camera in tile_times) else next(iter(tile_times))
+    ref_info = tile_times[ref_key]
     ts_content = str(ref_info["ts_content"])
     trust = str(ref_info.get("trust", "high"))
     ctx.shared_runtime["ts_content_grid"] = ts_content
-    ctx.shared_runtime["cam_times"] = cam_times
+    ctx.shared_runtime["tile_times"] = tile_times
+    ctx.shared_runtime["cam_times"] = tile_times
 
-    # Update measured speed from >= 20 samples
     measured = clock.measured_speed() if clock else None
     _RUNTIME["speed_observed"] = measured
+    ctx.shared_runtime["layout"] = _RUNTIME["layout"]
     ctx.shared_runtime["speed_commanded"] = _RUNTIME["speed_commanded"]
     ctx.shared_runtime["speed_observed"] = measured
 
-    # Track active covered seconds only when playback is advancing
-    if _RUNTIME["last_tick_wall"] is not None and _RUNTIME["sm_state"] == "WATCH":
+    # Active covered content time (only while advancing)
+    if _RUNTIME["last_tick_wall"] is not None and _RUNTIME["sm_state"] == "RUN":
         dt_w = max(0.0, wall_ts - _RUNTIME["last_tick_wall"])
         spd = measured if measured is not None else float(_RUNTIME["speed_commanded"])
-        if frame.grid_hash != _RUNTIME["last_grid_hash"]:
+        if grid_hash != _RUNTIME["last_grid_hash"]:
             _RUNTIME["active_seconds_covered"] += dt_w * max(0.0, spd)
     _RUNTIME["last_tick_wall"] = wall_ts
 
-    # Initial ARM -> PLAY -> WATCH transition
+    # IDLE -> ARM -> CONFIGURE -> RUN
     if _RUNTIME["sm_state"] == "IDLE":
         _RUNTIME["sm_state"] = "ARM"
-        target_spd = int(cfg.get("default_speed", 16))
-        _RUNTIME["speed_commanded"] = target_spd
-        ctx.shared_runtime["speed_commanded"] = target_spd
-        drv.set_speed(target_spd, cfg)
-        _RUNTIME["chunk_index"] += 1
-        _RUNTIME["chunk_start_wall"] = wall_ts
+        stores = list(cfg.get("stores", [ctx.store_name]))
+        init_layout = str(ctx.shared_runtime.get("requested_layout") or cfg.get("default_layout", "12up"))
+        init_speed = int(ctx.shared_runtime.get("requested_speed") or cfg.get("default_speed", 8))
+
+        drv.enter_remote_playback(cfg)
+        _RUNTIME["sm_state"] = "CONFIGURE"
+        drv.select_stores(stores, cfg)
+        drv.set_layout(init_layout, cfg)
+        drv.set_speed(init_speed, cfg)
+
+        _RUNTIME["layout"] = init_layout
+        if init_layout not in _RUNTIME["layouts_used"]:
+            _RUNTIME["layouts_used"].append(init_layout)
+        _RUNTIME["speed_commanded"] = init_speed
         _RUNTIME["last_grid_hash"] = grid_hash
         _RUNTIME["last_hash_change_wall"] = wall_ts
         _RUNTIME["last_content_ts"] = ts_content
         _RUNTIME["last_content_advance_wall"] = wall_ts
-        _RUNTIME["sm_state"] = "WATCH"
-        _emit(
-            ctx,
-            "chunk_start",
-            "GRID",
-            ts_content,
-            grid_hash,
-            {"chunk_index": _RUNTIME["chunk_index"], "speed_commanded": target_spd},
-            trust=trust,
-        )
-        _emit(ctx, "speed_set", "GRID", ts_content, grid_hash, {"speed_commanded": target_spd}, trust=trust)
-        ctx.bus.update_health("ok", f"Chunk {_RUNTIME['chunk_index']} started at {target_spd}x")
+        _RUNTIME["sm_state"] = "RUN"
+
+        ctx.shared_runtime["layout"] = init_layout
+        ctx.shared_runtime["speed_commanded"] = init_speed
+        _emit(ctx, "playback_start", ts_content, grid_hash, {"stores": stores, "layout": init_layout, "speed_commanded": init_speed}, trust=trust)
+        _emit(ctx, "speed_set", ts_content, grid_hash, {"layout": init_layout, "speed_commanded": init_speed}, trust=trust)
+        ctx.bus.update_health("ok", f"RUN {init_layout} @ {init_speed}x", metrics=health()["metrics"])
         return
 
-    # Track frame hash & OSD clock movement
+    # Handle mid-pass layout/speed switch requests (from scheduler or Gimli)
+    throttled, drop_layout = _read_gimli_directives(ctx)
+    req_layout = ctx.shared_runtime.pop("requested_layout", None) or drop_layout
+    req_speed = ctx.shared_runtime.pop("requested_speed", None)
+    if req_layout and req_layout != _RUNTIME["layout"]:
+        tgt_spd = int(req_speed or (cfg.get("tracked_speed", 2) if req_layout in ("4up", "1up") else cfg.get("default_speed", 8)))
+        switch_layout_and_speed(ctx, req_layout, tgt_spd, ts_content, grid_hash)
+    elif req_speed is not None and int(req_speed) != _RUNTIME["speed_commanded"]:
+        _RUNTIME["speed_commanded"] = int(req_speed)
+        drv.set_speed(int(req_speed), cfg)
+        if clock:
+            clock.reset_speed_window()
+        ctx.shared_runtime["speed_commanded"] = int(req_speed)
+        _emit(ctx, "speed_set", ts_content, grid_hash, {"layout": _RUNTIME["layout"], "speed_commanded": int(req_speed)}, trust=trust)
+
+    if throttled and _RUNTIME["speed_commanded"] in SPEED_LADDER:
+        idx = SPEED_LADDER.index(_RUNTIME["speed_commanded"])
+        if idx > 0:
+            new_spd = SPEED_LADDER[idx - 1]
+            _RUNTIME["speed_commanded"] = new_spd
+            drv.set_speed(new_spd, cfg)
+            if clock:
+                clock.reset_speed_window()
+            ctx.shared_runtime["speed_commanded"] = new_spd
+            _emit(ctx, "speed_set", ts_content, grid_hash, {"layout": _RUNTIME["layout"], "speed_commanded": new_spd, "throttled": True}, trust=trust)
+
+    # Track frame/OSD movement & single unexpected-stop watchdog
     if grid_hash != _RUNTIME["last_grid_hash"]:
         _RUNTIME["last_grid_hash"] = grid_hash
         _RUNTIME["last_hash_change_wall"] = wall_ts
+        if _RUNTIME["open_gap"] is not None:
+            _close_gap(ctx, ts_content, grid_hash)
+            _RUNTIME["recovery_attempts"] = 0
 
-    content_advanced = _RUNTIME["last_content_ts"] != ts_content
-    if content_advanced:
+    if _RUNTIME["last_content_ts"] != ts_content:
         _RUNTIME["last_content_ts"] = ts_content
         _RUNTIME["last_content_advance_wall"] = wall_ts
 
-    # VERIFY state after cut/recovery: require OSD advance > 5s content
-    if _RUNTIME["sm_state"] == "VERIFY":
-        start_c = _RUNTIME.get("verify_start_content_ts")
-        advanced_sec = 0.0
-        if start_c:
-            try:
-                advanced_sec = (datetime.fromisoformat(ts_content) - datetime.fromisoformat(start_c)).total_seconds()
-            except ValueError:
-                advanced_sec = 0.0
-        if advanced_sec > float(cfg.get("resume_verify_min_content_sec", 5.0)):
-            _RUNTIME["recovery_attempts"] = 0
-            _close_gap(ctx, ts_content, grid_hash)
-            drv.set_speed(_RUNTIME["speed_commanded"], cfg)
-            _RUNTIME["sm_state"] = "WATCH"
-            _emit(
-                ctx,
-                "resume",
-                "GRID",
-                ts_content,
-                grid_hash,
-                {"advanced_content_sec": advanced_sec, "chunk_index": _RUNTIME["chunk_index"]},
-                trust=trust,
-            )
-        elif (wall_ts - float(_RUNTIME.get("verify_start_wall", wall_ts))) > float(cfg.get("resume_verify_timeout_wall_sec", 12.0)):
-            _recover_step(ctx, drv, cfg, ts_content, grid_hash, "resume_failed_osd_stalled")
-            return
+    if (wall_ts - float(_RUNTIME["last_hash_change_wall"] or wall_ts)) > float(cfg.get("frozen_hash_sec", 3.0)):
+        _watchdog_recover(ctx, drv, cfg, ts_content, grid_hash, "unexpected_stop_frozen_frame", list(frame.tiles.keys()))
+        return
 
-    # Per-quadrant OpenD3D 24586 detection
-    for cam, quad in frame.quads.items():
-        is_d3d, d3d_msg = detect_opend3d_quadrant(quad, ocr_fn=ocr_fn)
-        if is_d3d:
-            retries = _RUNTIME["opend3d_retries"].get(cam, 0) + 1
-            _RUNTIME["opend3d_retries"][cam] = retries
-            _RUNTIME["missing_cameras"].add(cam)
-            _emit(
-                ctx,
-                "error",
-                cam,
-                ts_content,
-                frame.quad_hashes[cam],
-                {"error_code": "OpenD3D_24586", "detail": d3d_msg, "retry": retries},
-                trust="high",
-            )
-            _emit(
-                ctx,
-                "gap",
-                cam,
-                ts_content,
-                frame.quad_hashes[cam],
-                {"phase": "missing", "camera": cam, "cause": "OpenD3D_24586"},
-            )
-            if retries == 1:
-                # Retry channel once per Section 6.7
-                drv.click(cfg["ui_controls"].get("play_pause_xy"))
-            else:
-                _alert(
-                    ctx,
-                    "dead_feed",
-                    "critical",
-                    cam,
-                    ts_content,
-                    frame.quad_hashes[cam],
-                    f"{cam} OpenD3D 24586 persisted; marked MISSING; switch iVMS to software decode",
-                )
-
-    # Cutoff & failure detection in Section 6.4 priority order
-    if _RUNTIME["sm_state"] == "WATCH":
-        # 1. End of playback toast / progress bar
-        toast_txt, _ = ocr_text_region(frame.full_bgr, tuple(cfg["ui_controls"].get("progress_end_roi", [0.85, 0.93, 0.99, 0.99])), ocr_fn=ocr_fn)
-        if "playback ended" in toast_txt.lower() or "end of playback" in toast_txt.lower():
-            finish_day(ctx, ts_content, grid_hash)
-            return
-
-        # 2. Frame hash unchanged > 2s
-        if wall_ts - float(_RUNTIME["last_hash_change_wall"] or wall_ts) > float(cfg.get("frozen_hash_sec", 2.0)):
-            _recover_step(ctx, drv, cfg, ts_content, grid_hash, "frozen_frame_hash")
-            return
-
-        # 3. OSD clock stopped while state is PLAY/WATCH
-        if wall_ts - float(_RUNTIME["last_content_advance_wall"] or wall_ts) > float(cfg.get("frozen_osd_sec", 4.0)):
-            _recover_step(ctx, drv, cfg, ts_content, grid_hash, "osd_clock_stopped")
-            return
-
-        # 4. Player clock text stopped (if configured/readable)
-        p_txt, _ = ocr_text_region(frame.full_bgr, tuple(cfg["ui_controls"].get("player_clock_roi", [0.05, 0.93, 0.30, 0.99])), ocr_fn=ocr_fn)
-        if p_txt.strip():
-            if _RUNTIME["last_player_clock_text"] == p_txt.strip():
-                if wall_ts - float(_RUNTIME["last_player_clock_wall"] or wall_ts) > float(cfg.get("frozen_osd_sec", 4.0)):
-                    _recover_step(ctx, drv, cfg, ts_content, grid_hash, "player_clock_stopped")
-                    return
-            else:
-                _RUNTIME["last_player_clock_text"] = p_txt.strip()
-                _RUNTIME["last_player_clock_wall"] = wall_ts
-
-        # 5. Unknown dialog OCR (optional hook via shared_runtime or dialog_roi)
-        dlg_text = ctx.shared_runtime.get("dialog_ocr_text", "")
-        if dlg_text:
-            wl = [w.lower() for w in cfg.get("whitelisted_dialogs", [])]
-            if not any(w in dlg_text.lower() for w in wl):
-                _RUNTIME["sm_state"] = "HALT"
-                _RUNTIME["state"] = "failed"
-                _RUNTIME["detail"] = f"Unknown dialog halted playback: {dlg_text}"
-                _alert(ctx, "unknown_dialog", "critical", "GRID", ts_content, grid_hash, _RUNTIME["detail"])
-                return
-
-        # 6. OSD clock jumped to present (silent live fallback)
-        if ref_info.get("ocr_ok") and clock is not None:
-            try:
-                osd_dt = datetime.fromisoformat(str(ref_info.get("ts_osd_raw")))
-                if clock.looks_like_live_fallback(osd_dt, datetime.fromtimestamp(wall_ts)):
-                    _recover_step(ctx, drv, cfg, ts_content, grid_hash, "silent_fallback_to_live")
-                    return
-            except Exception:
-                pass
-
-        # 7. Window title bar / foreground occlusion check
-        fg_ok, fg_detail = (frame.foreground_ok, frame.foreground_detail)
-        if not fg_ok:
-            _open_gap(ctx, "GRID", ts_content, f"occluded_focus_lost:{fg_detail}", grid_hash)
-            drv.press_key(cfg["hotkeys"].get("play_pause"))
-            check_ivms_foreground()
-            _RUNTIME["state"] = "degraded"
-            _RUNTIME["detail"] = f"Window occluded ({fg_detail})"
-            ctx.bus.update_health("degraded", _RUNTIME["detail"], last_error=fg_detail)
-            return
-
-        # Planned proactive cut at 4:30 (270s) wall clock
-        chunk_elapsed = wall_ts - float(_RUNTIME["chunk_start_wall"] or wall_ts)
-        if chunk_elapsed >= float(cfg.get("planned_cut_wall_sec", 270.0)):
-            _RUNTIME["sm_state"] = "CUT"
-            _emit(
-                ctx,
-                "cut",
-                "GRID",
-                ts_content,
-                grid_hash,
-                {"chunk_index": _RUNTIME["chunk_index"], "chunk_wall_sec": round(chunk_elapsed, 2), "planned": True},
-                trust=trust,
-            )
-            drv.click(cfg["ui_controls"].get("play_pause_xy")) or drv.press_key(cfg["hotkeys"].get("play_pause"))
-            _RUNTIME["sm_state"] = "REPLAY"
-            overlap = float(cfg.get("overlap_content_sec", 45.0))
-            try:
-                seek_dt = datetime.fromisoformat(ts_content) - timedelta(seconds=overlap)
-                drv.seek_to_content_ts(seek_dt, cfg)
-            except ValueError:
-                pass
-            drv.click(cfg["ui_controls"].get("play_pause_xy")) or drv.press_key(cfg["hotkeys"].get("play_pause"))
-            drv.set_speed(_RUNTIME["speed_commanded"], cfg)
-            _RUNTIME["chunk_index"] += 1
-            _RUNTIME["chunk_start_wall"] = wall_ts
-            _RUNTIME["verify_start_wall"] = wall_ts
-            _RUNTIME["verify_start_content_ts"] = ts_content
-            _RUNTIME["sm_state"] = "VERIFY"
-            _emit(
-                ctx,
-                "chunk_start",
-                "GRID",
-                ts_content,
-                grid_hash,
-                {"chunk_index": _RUNTIME["chunk_index"], "overlap_sec": overlap, "speed_commanded": _RUNTIME["speed_commanded"]},
-                trust=trust,
-            )
-            return
-
-        # Adaptive speed policy (Section 6.5)
-        throttled, pause_req, relook = _read_external_directives(ctx)
-        if pause_req:
-            _RUNTIME["sm_state"] = "PAUSE"
-            drv.press_key(cfg["hotkeys"].get("play_pause"))
-            _open_gap(ctx, "GRID", ts_content, "gimli_pause_request", grid_hash)
-            ctx.bus.update_health("degraded", "Paused by Gimli", metrics={"sm_state": "PAUSE"})
-            return
-
-        max_motion = max(frame.motion_ratios.values()) if frame.motion_ratios else 0.0
-        occupied_hint = bool(ctx.shared_runtime.get("occupied_hint", False))
-        desired_speed = _choose_target_speed(cfg, max_motion, throttled, relook, occupied_hint)
-        if desired_speed != _RUNTIME["speed_commanded"]:
-            _RUNTIME["speed_commanded"] = desired_speed
-            ctx.shared_runtime["speed_commanded"] = desired_speed
-            drv.set_speed(desired_speed, cfg)
-            if clock:
-                clock.reset_speed_window()
-            _emit(ctx, "speed_set", "GRID", ts_content, grid_hash, {"speed_commanded": desired_speed, "throttled": throttled}, trust=trust)
-
-        if measured is not None:
-            _emit(ctx, "speed_observed", "GRID", ts_content, grid_hash, {"speed_observed": measured}, trust=trust)
+    if measured is not None:
+        _emit(ctx, "speed_observed", ts_content, grid_hash, {"layout": _RUNTIME["layout"], "speed_observed": measured}, trust=trust)
 
     _RUNTIME["state"] = "ok"
-    _RUNTIME["detail"] = f"{_RUNTIME['sm_state']} chunk={_RUNTIME['chunk_index']} cmd={_RUNTIME['speed_commanded']}x obs={_RUNTIME['speed_observed']}"
+    _RUNTIME["detail"] = f"{_RUNTIME['sm_state']} {_RUNTIME['layout']} cmd={_RUNTIME['speed_commanded']}x obs={_RUNTIME['speed_observed']}"
     ctx.bus.update_health("ok", _RUNTIME["detail"], metrics=health()["metrics"])
 
 

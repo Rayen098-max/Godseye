@@ -1,17 +1,18 @@
-"""Phase 1 Acceptance Tests (Section 10): Bilbo playback controller & Legolas speed gate."""
+"""Section 13 Tests 6, 7, 9, 10: Grid mode 0 IDs, Tile mode speed gate, layout switch speed reverify, USB cable pull."""
 from datetime import datetime, timedelta
 import numpy as np
 
-from godseye.bots import bilbo, legolas
+from godseye.bots import bilbo, legolas, theoden
 from godseye.core.bot_api import make_bot_context
 from godseye.core.bus import EventBus
 from godseye.core.capture import CaptureManager
 from godseye.core.clock import ClockNormalizer
 
 
-class FakeDriver:
+class FakeTabletDriver:
     def __init__(self):
         self.calls = []
+        self.driver_speed = 1
 
     def click(self, xy):
         self.calls.append(("click", xy))
@@ -23,6 +24,7 @@ class FakeDriver:
 
     def set_speed(self, speed, cfg):
         self.calls.append(("set_speed", speed))
+        self.driver_speed = speed
         return True
 
     def seek_to_content_ts(self, target_ts, cfg):
@@ -30,236 +32,158 @@ class FakeDriver:
         return True
 
     def enter_remote_playback(self, cfg):
-        self.calls.append(("remote_playback",))
+        self.calls.append(("enter_playback",))
         return True
 
-    def restart_ivms(self, cfg):
-        self.calls.append(("restart_ivms",))
+    def restart_app(self, cfg):
+        self.calls.append(("restart_app",))
+        return True
+
+    def set_layout(self, layout, cfg):
+        self.calls.append(("set_layout", layout))
+        self.driver_speed = 1
+        return True
+
+    def select_stores(self, stores, cfg):
+        self.calls.append(("select_stores", stores))
         return True
 
 
-def _reset_bilbo():
+def _reset_bilbo_legolas():
     bilbo._RUNTIME.update({
-        "state": "ok",
-        "sm_state": "IDLE",
-        "detail": "Idle",
-        "speed_commanded": 1,
-        "speed_observed": None,
-        "chunk_index": 0,
-        "chunk_start_wall": None,
-        "last_grid_hash": None,
-        "last_hash_change_wall": None,
-        "last_content_ts": None,
-        "last_content_advance_wall": None,
-        "last_player_clock_text": None,
-        "last_player_clock_wall": None,
-        "recovery_attempts": 0,
-        "opend3d_retries": {},
-        "missing_cameras": set(),
-        "gaps": [],
-        "open_gap": None,
-        "active_seconds_covered": 0.0,
-        "last_tick_wall": None,
-        "last_gimli_seq": 0,
-        "last_relook_seq": 0,
-        "throttled_by_gimli": False,
-        "recent_records": [],
-        "errors": [],
+        "state": "ok", "sm_state": "IDLE", "detail": "Idle", "layout": "12up",
+        "speed_commanded": 8, "speed_observed": None, "layouts_used": [],
+        "last_grid_hash": None, "last_hash_change_wall": None,
+        "last_content_ts": None, "last_content_advance_wall": None,
+        "recovery_attempts": 0, "gaps": [], "open_gap": None,
+        "active_seconds_covered": 0.0, "last_tick_wall": None,
+        "last_gimli_seq": 0, "throttled_by_gimli": False,
+        "recent_records": [], "errors": [],
+    })
+    legolas._RUNTIME.update({
+        "state": "ok", "detail": "", "last_sample_wall": {},
+        "detections_total": 0, "tracks_total": 0, "presence_total": 0,
+        "recent_records": [], "errors": [],
+    })
+    theoden._RUNTIME.update({
+        "state": "ok", "detail": "", "last_seq": 0, "escalated_total": 0,
+        "suppressed_total": 0, "active_alerts": [], "recent_records": [], "errors": [],
     })
 
 
-def _make_grid_with_seed(seed: int) -> np.ndarray:
+def _make_grid(seed: int, w: int = 960, h: int = 544) -> np.ndarray:
     rng = np.random.default_rng(seed)
-    return rng.integers(0, 255, size=(180, 320, 3), dtype=np.uint8)
+    return rng.integers(0, 255, size=(h, w, 3), dtype=np.uint8)
 
 
-def _make_subtle_grid(tick: int) -> np.ndarray:
-    """Changes a tiny 4x4 patch per tick so grid_hash changes without triggering motion_ratio >= 0.015."""
-    img = np.full((180, 320, 3), 40, dtype=np.uint8)
-    img[5:9, 5:9] = (tick * 17) % 255
-    return img
-
-
-def test_speed_16x_commanded_but_10x_observed_blocks_track_ids(tmp_path):
-    _reset_bilbo()
-    legolas._RUNTIME["last_sample_wall"].clear()
+def test_grid_mode_8x_emits_zero_track_ids(tmp_path):
+    _reset_bilbo_legolas()
     bus = EventBus(db_path=str(tmp_path / "e.db"), jsonl_path=str(tmp_path / "e.jsonl"))
-    cap = CaptureManager(check_foreground=False)
-
-    ocr_state = {"text": "16-12-2026 Wed 11:00:00"}
-    clock = ClockNormalizer(min_speed_samples=20, ocr_fn=lambda crop: (ocr_state["text"], 0.95))
-    drv = FakeDriver()
-    # Legolas detects someone on tick 23 while observed speed is 10x (> 2x) -> must emit presence only, no track
-    def det_fn(cam, q, allow_tracks, imgsz):
-        return [{"bbox": [10, 10, 50, 90], "conf": 0.9, "track_id": 42}]
+    cap = CaptureManager(backend="tablet", layout="12up")
+    cf = cap.frame_from_grid_image(_make_grid(1), layout="12up", wall_ts=1000.0)
 
     shared = {
-        "bilbo_driver": drv,
-        "ocr_fn": lambda crop: ("", 0.0),
-        "legolas_detector_fn": det_fn,
+        "layout": "12up",
+        "speed_commanded": 8.0,
+        "speed_observed": 8.0,
+        "ts_content_grid": "2026-12-16T11:00:00",
+        "legolas_detector_fn": lambda cam, img, allow_tracks, imgsz: [{"bbox": [40, 40, 90, 120], "conf": 0.9, "track_id": 99}],
     }
-    ctx_b = make_bot_context(bilbo.NAME, bus, bilbo.DEFAULT_CONFIG, "Andheri_Lux", "2026-12-16", config_dir=str(tmp_path / "cfg"), clock=clock, shared_runtime=shared)
-    ctx_l = make_bot_context(legolas.NAME, bus, legolas.DEFAULT_CONFIG, "Andheri_Lux", "2026-12-16", config_dir=str(tmp_path / "cfg"), clock=clock, shared_runtime=shared)
-
-    base = datetime(2026, 12, 16, 11, 0, 0)
-    for i in range(25):
-        # Advance 10s content per 1s wall despite commanded 16x; keep occupied_hint False until tick 23
-        if i < 23:
-            shared["legolas_detector_fn"] = lambda cam, q, allow_tracks, imgsz: []
-        else:
-            shared["legolas_detector_fn"] = det_fn
-        ocr_state["text"] = (base + timedelta(seconds=i * 10)).strftime("%d-%m-%Y Wed %H:%M:%S")
-        cf = cap.frame_from_grid_image(_make_subtle_grid(i + 1), wall_ts=1000.0 + i)
-        ctx_b.current_frame = cf
-        ctx_l.current_frame = cf
-        bilbo.run(ctx_b)
-        if i == 23:
-            # Measure at 16x commanded / 10x observed before speed policy reacts on next tick
-            legolas.run(ctx_l)
-        else:
-            legolas.run(ctx_l)
-
-    spd_obs_recs = bus.query(bot="bilbo", record_type="speed_observed")
-    assert spd_obs_recs
-    # Check the 16x window sample
-    sixteen_recs = [r for r in spd_obs_recs if r["speed_commanded"] == 16.0]
-    assert sixteen_recs
-    assert abs(sixteen_recs[-1]["speed_observed"] - 10.0) < 0.05
-
-    # Legolas must NOT emit any 'track' records above 2x
-    assert bus.query(bot="legolas", record_type="track") == []
-    pres = bus.query(bot="legolas", record_type="presence")
-    assert len(pres) > 0
-    assert any(p["speed_commanded"] == 16.0 and abs(p["speed_observed"] - 10.0) < 0.05 for p in pres)
-
-
-def test_planned_cut_at_430_and_overlap_verify(tmp_path):
-    _reset_bilbo()
-    bus = EventBus(db_path=str(tmp_path / "e.db"), jsonl_path=str(tmp_path / "e.jsonl"))
-    cap = CaptureManager(check_foreground=False)
-    ocr_state = {"text": "16-12-2026 Wed 11:00:00"}
-    clock = ClockNormalizer(min_speed_samples=5, ocr_fn=lambda crop: (ocr_state["text"], 0.95))
-    drv = FakeDriver()
-    shared = {"bilbo_driver": drv, "ocr_fn": lambda crop: ("", 0.0)}
-    ctx_b = make_bot_context(bilbo.NAME, bus, bilbo.DEFAULT_CONFIG, "Andheri_Lux", "2026-12-16", config_dir=str(tmp_path / "cfg"), clock=clock, shared_runtime=shared)
-
-    # Start chunk at t=1000
-    ctx_b.current_frame = cap.frame_from_grid_image(_make_subtle_grid(1), wall_ts=1000.0)
-    bilbo.run(ctx_b)
-    assert bilbo._RUNTIME["chunk_index"] == 1
-
-    # Advance within chunk before 270s
-    ocr_state["text"] = "16-12-2026 Wed 11:20:00"
-    ctx_b.current_frame = cap.frame_from_grid_image(_make_subtle_grid(2), wall_ts=1150.0)
-    bilbo.run(ctx_b)
-    assert bilbo._RUNTIME["sm_state"] == "WATCH"
-
-    # Cross 270s (4:30) wall clock -> planned cut + chunk 2 + VERIFY
-    ocr_state["text"] = "16-12-2026 Wed 11:36:00"
-    ctx_b.current_frame = cap.frame_from_grid_image(_make_subtle_grid(3), wall_ts=1271.0)
-    bilbo.run(ctx_b)
-    assert bilbo._RUNTIME["chunk_index"] == 2
-    assert bilbo._RUNTIME["sm_state"] == "VERIFY"
-    cuts = bus.query(bot="bilbo", record_type="cut")
-    assert len(cuts) == 1 and cuts[0]["payload"]["planned"] is True
-
-    # Verify succeeds once OSD advances > 5s content
-    ocr_state["text"] = "16-12-2026 Wed 11:36:08"
-    ctx_b.current_frame = cap.frame_from_grid_image(_make_subtle_grid(4), wall_ts=1272.5)
-    bilbo.run(ctx_b)
-    assert bilbo._RUNTIME["sm_state"] == "WATCH"
-
-
-def test_legolas_emits_tracks_at_2x_or_below(tmp_path):
-    legolas._RUNTIME["last_sample_wall"].clear()
-    bus = EventBus(db_path=str(tmp_path / "e.db"), jsonl_path=str(tmp_path / "e.jsonl"))
-    cap = CaptureManager(check_foreground=False)
-    shared = {
-        "ts_content_grid": "2026-12-16T11:05:00",
-        "speed_commanded": 2.0,
-        "speed_observed": 1.9,
-        "geometry_version": "v1-abc",
-        "legolas_detector_fn": lambda cam, q, allow_tracks, imgsz: [{"bbox": [10, 20, 40, 80], "conf": 0.88, "track_id": 7}],
-    }
-    cf = cap.frame_from_grid_image(_make_grid_with_seed(99), wall_ts=2000.0)
-    ctx_l = make_bot_context(legolas.NAME, bus, legolas.DEFAULT_CONFIG, "Andheri_Lux", "2026-12-16", config_dir=str(tmp_path / "cfg"), current_frame=cf, shared_runtime=shared)
+    ctx_l = make_bot_context(legolas.NAME, bus, legolas.DEFAULT_CONFIG, "andheri_lux", "2026-12-16", config_dir=str(tmp_path / "cfg"), current_frame=cf, shared_runtime=shared)
     legolas.run(ctx_l)
 
+    assert bus.query(bot="legolas", record_type="track") == []
+    pres = bus.query(bot="legolas", record_type="presence")
+    assert len(pres) == 12
+    assert all(p["layout"] == "12up" and p["payload"]["mode"] == "grid" for p in pres)
+
+
+def test_tile_mode_4x_refuses_track_id_and_2x_emits_track(tmp_path):
+    _reset_bilbo_legolas()
+    bus = EventBus(db_path=str(tmp_path / "e.db"), jsonl_path=str(tmp_path / "e.jsonl"))
+    cap = CaptureManager(backend="tablet", layout="4up")
+    cf = cap.frame_from_grid_image(_make_grid(2), layout="4up", wall_ts=1000.0)
+
+    shared = {
+        "layout": "4up",
+        "speed_commanded": 4.0,
+        "speed_observed": 4.0,
+        "ts_content_grid": "2026-12-16T11:05:00",
+        "legolas_detector_fn": lambda cam, img, allow_tracks, imgsz: [{"bbox": [10, 20, 40, 80], "conf": 0.88, "track_id": 7 if allow_tracks else None}],
+    }
+    ctx_l = make_bot_context(legolas.NAME, bus, legolas.DEFAULT_CONFIG, "andheri_lux", "2026-12-16", config_dir=str(tmp_path / "cfg"), current_frame=cf, shared_runtime=shared)
+    legolas.run(ctx_l)
+
+    assert bus.query(bot="legolas", record_type="track") == []
+    assert len(bus.query(bot="legolas", record_type="presence")) == 4
+
+    # Now drop to 2x on next sample -> emits track IDs
+    shared["speed_commanded"] = 2.0
+    shared["speed_observed"] = 2.0
+    cf2 = cap.frame_from_grid_image(_make_grid(3), layout="4up", wall_ts=1002.0)
+    ctx_l.current_frame = cf2
+    legolas.run(ctx_l)
     tracks = bus.query(bot="legolas", record_type="track")
     assert len(tracks) == 4
-    assert tracks[0]["payload"]["track_id"] == 7
-    assert tracks[0]["geometry_version"] == "v1-abc"
+    assert tracks[0]["layout"] == "4up" and tracks[0]["speed_observed"] == 2.0
 
 
-def test_early_cutoff_at_3min_recovers_and_kills_dont_count_as_empty(tmp_path):
-    _reset_bilbo()
+def test_layout_switch_resets_and_reverifies_speed(tmp_path):
+    _reset_bilbo_legolas()
     bus = EventBus(db_path=str(tmp_path / "e.db"), jsonl_path=str(tmp_path / "e.jsonl"))
-    cap = CaptureManager(check_foreground=False)
+    cap = CaptureManager(backend="tablet", layout="12up")
     ocr_state = {"text": "16-12-2026 Wed 11:00:00"}
     clock = ClockNormalizer(min_speed_samples=5, ocr_fn=lambda crop: (ocr_state["text"], 0.95))
-    drv = FakeDriver()
-    shared = {"bilbo_driver": drv, "ocr_fn": lambda crop: ("", 0.0)}
-    ctx_b = make_bot_context(bilbo.NAME, bus, bilbo.DEFAULT_CONFIG, "Andheri_Lux", "2026-12-16", config_dir=str(tmp_path / "cfg"), clock=clock, shared_runtime=shared)
+    drv = FakeTabletDriver()
+    shared = {"bilbo_driver": drv}
+
+    ctx_b = make_bot_context(bilbo.NAME, bus, bilbo.DEFAULT_CONFIG, "andheri_lux", "2026-12-16", config_dir=str(tmp_path / "cfg"), capture=cap, clock=clock, shared_runtime=shared)
 
     base = datetime(2026, 12, 16, 11, 0, 0)
-    # Normal playback ticks for 3 ticks
-    for i in range(3):
+    for i in range(6):
         ocr_state["text"] = (base + timedelta(seconds=i * 8)).strftime("%d-%m-%Y Wed %H:%M:%S")
-        ctx_b.current_frame = cap.frame_from_grid_image(_make_grid_with_seed(10 + i), wall_ts=1000.0 + i)
+        ctx_b.current_frame = cap.frame_from_grid_image(_make_grid(10 + i), layout="12up", wall_ts=1000.0 + i)
         bilbo.run(ctx_b)
 
-    covered_before_freeze = bilbo._RUNTIME["active_seconds_covered"]
+    # Request layout switch to 4up @ 2x mid-pass
+    shared["requested_layout"] = "4up"
+    shared["requested_speed"] = 2
+    for j in range(6):
+        ocr_state["text"] = (base + timedelta(seconds=48 + j * 2)).strftime("%d-%m-%Y Wed %H:%M:%S")
+        ctx_b.current_frame = cap.frame_from_grid_image(_make_grid(30 + j), layout="4up", wall_ts=1006.0 + j)
+        bilbo.run(ctx_b)
 
-    # Freeze frame hash for > 2s (feed killed / early cutoff at 3:00)
-    frozen_img = _make_grid_with_seed(12)
-    ctx_b.current_frame = cap.frame_from_grid_image(frozen_img, wall_ts=1005.5)
-    bilbo.run(ctx_b)
-
-    assert bilbo._RUNTIME["sm_state"] == "VERIFY"
-    assert bilbo._RUNTIME["open_gap"] is not None
-    # Frozen frame must NOT add to covered active time
-    assert bilbo._RUNTIME["active_seconds_covered"] == covered_before_freeze
-
-    # Resume succeeds when OSD advances > 5s content
-    ocr_state["text"] = (base + timedelta(seconds=30)).strftime("%d-%m-%Y Wed %H:%M:%S")
-    ctx_b.current_frame = cap.frame_from_grid_image(_make_grid_with_seed(50), wall_ts=1007.0)
-    bilbo.run(ctx_b)
-
-    assert bilbo._RUNTIME["sm_state"] == "WATCH"
-    assert bilbo._RUNTIME["open_gap"] is None
-    assert len(bilbo._RUNTIME["gaps"]) == 1
-    assert any(r["record_type"] == "resume" for r in bus.query(bot="bilbo"))
+    assert ("set_layout", "4up") in drv.calls
+    assert ("set_speed", 2) in drv.calls
+    obs_recs = bus.query(bot="bilbo", record_type="speed_observed")
+    assert obs_recs[-1]["speed_commanded"] == 2.0
+    assert abs(obs_recs[-1]["speed_observed"] - 2.0) < 0.05
 
 
-def test_opend3d_marks_camera_missing_in_coverage(tmp_path):
-    _reset_bilbo()
+def test_usb_cable_pull_logs_missing_recovers_and_theoden_only_alerts(tmp_path):
+    _reset_bilbo_legolas()
     bus = EventBus(db_path=str(tmp_path / "e.db"), jsonl_path=str(tmp_path / "e.jsonl"))
-    cap = CaptureManager(check_foreground=False)
+    cap = CaptureManager(backend="tablet", layout="12up")
+    drv = FakeTabletDriver()
+    shared = {"bilbo_driver": drv, "ts_content_grid": "2026-12-16T11:30:00"}
 
-    def fake_ocr(crop):
-        # Return OpenD3D text when inspecting flat-grey quadrant center, else OSD timestamp
-        if float(np.std(crop)) < 2.0:
-            return "Playback failed. Error code: OpenD3D, ErrMsgErrorCode24586", 0.9
-        return "16-12-2026 Wed 11:00:10", 0.95
+    ctx_b = make_bot_context(bilbo.NAME, bus, bilbo.DEFAULT_CONFIG, "andheri_lux", "2026-12-16", config_dir=str(tmp_path / "cfg"), capture=cap, shared_runtime=shared)
+    t_cfg = {**theoden.DEFAULT_CONFIG, "alerts_jsonl_path": str(tmp_path / "alerts.jsonl"), "enable_windows_toast": False}
+    ctx_t = make_bot_context(theoden.NAME, bus, t_cfg, "andheri_lux", "2026-12-16", config_dir=str(tmp_path / "cfg"), shared_runtime=shared)
 
-    clock = ClockNormalizer(min_speed_samples=5, ocr_fn=fake_ocr)
-    drv = FakeDriver()
-    shared = {"bilbo_driver": drv, "ocr_fn": fake_ocr}
-    ctx_b = make_bot_context(bilbo.NAME, bus, bilbo.DEFAULT_CONFIG, "Andheri_Lux", "2026-12-16", config_dir=str(tmp_path / "cfg"), clock=clock, shared_runtime=shared)
-
-    # Make top-right quadrant (Camera_09) flat grey (OpenD3D 24586)
-    grid = _make_grid_with_seed(77)
-    grid[0:90, 160:320] = 90  # flat grey Camera_09
-    ctx_b.current_frame = cap.frame_from_grid_image(grid, wall_ts=1000.0)
-    bilbo.run(ctx_b)  # IDLE -> WATCH
-
-    grid2 = _make_grid_with_seed(78)
-    grid2[0:90, 160:320] = 90
-    ctx_b.current_frame = cap.frame_from_grid_image(grid2, wall_ts=1001.0)
+    # Start RUN
+    ctx_b.current_frame = cap.frame_from_grid_image(_make_grid(1), layout="12up", wall_ts=1000.0)
     bilbo.run(ctx_b)
 
-    cov = bilbo.finish_day(ctx_b, "2026-12-16T11:00:10", ctx_b.current_frame.grid_hash)
-    assert "Camera_09" in cov["missing_cameras"]
-    err_recs = bus.query(bot="bilbo", record_type="error", camera="Camera_09")
-    assert len(err_recs) >= 1
-    assert err_recs[0]["payload"]["error_code"] == "OpenD3D_24586"
+    # Simulate USB cable pulled -> frame is None across 4 watchdog ticks -> HALT + alert
+    ctx_b.current_frame = None
+    for _ in range(4):
+        bilbo.run(ctx_b)
+    theoden.run(ctx_t)
+
+    assert bilbo.health()["metrics"]["sm_state"] == "HALT"
+    gaps = bus.query(bot="bilbo", record_type="gap")
+    assert gaps and gaps[0]["payload"]["status"] == "MISSING"
+    human_alerts = bus.query(bot="theoden", record_type="human_alert")
+    assert len(human_alerts) == 1
+    assert human_alerts[0]["payload"]["kind"] == "cable_loss"

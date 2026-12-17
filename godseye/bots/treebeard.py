@@ -48,7 +48,8 @@ def run(ctx) -> None:
             {
                 "bot": NAME,
                 "record_type": "waiting_on",
-                "camera": "GRID",
+                "store_key": ctx.store_name,
+                "camera_key": "GRID",
                 "ts_content": ts_c,
                 "frame_hash": fhash,
                 "payload": {"waiting_on": ["gandalf"]},
@@ -82,7 +83,7 @@ def run(ctx) -> None:
 
         # Write Tab 1 rough summary row + Tab 2 parameter scorecard row
         wb.log_rough_observation(
-            sc["camera"],
+            f"{sc['store_key']}/{sc['camera_key']}",
             gid,
             cid,
             "Verified_Summary",
@@ -99,11 +100,14 @@ def run(ctx) -> None:
             {
                 "bot": NAME,
                 "record_type": "rollup",
-                "camera": sc["camera"],
+                "store_key": sc["store_key"],
+                "camera_key": sc["camera_key"],
+                "layout": sc.get("layout"),
                 "ts_content": sc["ts_content"],
                 "frame_hash": sc.get("frame_hash"),
                 "crop_path": sc.get("crop_path"),
                 "payload": {
+                    "store_key": sc["store_key"],
                     "customer_id": cid,
                     "day_type": day_type,
                     "duration_minutes": dur_min,
