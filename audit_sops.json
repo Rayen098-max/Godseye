@@ -1,0 +1,37 @@
+{
+  "store_rules": {
+    "non_mall_exception_minutes": 3,
+    "ignore_hand_gesturing_pointing": true,
+    "sleep_lab_must_be_customer_performed": true,
+    "mattress_experience_minimum_count": 3,
+    "mattress_experience_requires_lying_down": true
+  },
+  "parameters": [
+    {"id": "P01", "name": "Store Ambience (Product alignment & Hygiene)", "weight": 3, "criteria": "All 3 LEDs ON, video/content playing, store clean, no clutter on desk/table, wooden standee on billing counter."},
+    {"id": "P02", "name": "Welcoming the customer", "weight": 3, "criteria": "CRE attends the customer at the door/entrance."},
+    {"id": "P03", "name": "Staff Grooming", "weight": 5, "criteria": "Right clothes (uniform), right posture (confident & professional)."},
+    {"id": "P04", "name": "Water bottles offered", "weight": 4, "criteria": "CRE offers water bottle to the customer."},
+    {"id": "P05", "name": "Duration of interactions", "weight": 5, "criteria": "Customer spends more than 10 minutes in store interacting/engaging."},
+    {"id": "P06", "name": "Sleep Lab experienced", "weight": 8, "criteria": "Customer themselves touches the acrylic & flips it (carrying SmartGRID on mattress does NOT count)."},
+    {"id": "P07", "name": "Desk Experienced", "weight": 5, "criteria": "Adjustable Desk clean & clutter-free, chair aligned with desk, staff NOT using desk for personal use, no laptop/mobile charging on it."},
+    {"id": "P08", "name": "Foot Massager Experienced", "weight": 8, "criteria": "Customer trying the foot massager."},
+    {"id": "P09", "name": "Mattress Experienced", "weight": 8, "criteria": "Customer lies down and experiences at least 3 mattresses (following mattress recommender process)."},
+    {"id": "P10", "name": "Recliner bed Experienced", "weight": 5, "criteria": "Customer experiences the reclining function of the bed."},
+    {"id": "P11", "name": "Recliner Sofa Experienced", "weight": 5, "criteria": "Customer experiences the reclining function of the sofa."},
+    {"id": "P12", "name": "Chair Experienced", "weight": 5, "criteria": "Customer sitting & trying the chair."},
+    {"id": "P13", "name": "Accessories Experienced", "weight": 5, "criteria": "Taking customer to accessories compartment OR checking comforter/protector/neck massager/cushion."},
+    {"id": "P14", "name": "Tab usage: discounts & mattress layers", "weight": 5, "criteria": "Using the tablet for demonstrating mattress layers & navigating website to check right price/discounts."},
+    {"id": "P15", "name": "Brand awareness", "weight": 5, "criteria": "Brochure, visiting card, and mattress miniature being used."},
+    {"id": "P16", "name": "Walk them to door", "weight": 3, "criteria": "CRE walks the customer back to the door on exit."},
+    {"id": "P17", "name": "Retail 2.0 (headphone+coffee+eye mask)", "weight": 5, "criteria": "Menu card offered, customer uses headphone & eye mask while trying recliner/elevate bed, music played."},
+    {"id": "P18", "name": "Mattress recommender (T-shape)", "weight": 8, "criteria": "Mattress recommender (T-shape) process followed."},
+    {"id": "P19", "name": "Touchscreen TV App usage (Chair/Sofa)", "weight": 5, "criteria": "Explain sofa / chair mechanism using Touchscreen TV."}
+  ],
+  "total_weight": 100,
+  "weekday_vs_weekend_scenarios": [
+    "S1_Mattress_Customer: Track % asked to sit on sofa, % experiencing >3 mattresses, % shown Mattress Recommender (MR), % offered tea/coffee, % showcased accessories (Weekday vs Weekend).",
+    "S2_Peak_Occupancy: Compare CRE journey & service quality when multiple customers walk in simultaneously on Weekends vs Weekdays.",
+    "S3_Direct_Sofa_Customer: When customer sits on sofa directly upon entry, track what other products are shown and whether Foot Massager is offered (Weekday vs Weekend).",
+    "S4_Chair_Desk_CrossSell_Mandate: Mandatory check - if customer comes for a Chair, were they shown the Adjustable Desk? If customer comes for a Desk, were they shown the Chair?"
+  ]
+}

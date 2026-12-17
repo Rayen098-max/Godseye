@@ -1,0 +1,16 @@
+# Secrets & Environment
+.env
+
+# Virtual Environment & Python Cache
+.venv/
+__pycache__/
+*.pyc
+
+# Large Model Weights & Generated Outputs
+*.pt
+*.onnx
+*.db
+*.csv
+*_audit_report.xlsx
+processed_data/
+sample_frame.jpg
